@@ -25,8 +25,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles, ASCII isometric atlas pipeline, mod manifests | `HU-FND-010` – `HU-FND-030` | `Implemented & Verified` |
 | **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, rulesets, `.cpsave` | `HU-SIM-010` – `HU-SIM-080` | `Implemented & Verified` |
-| **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher | `HU-VIS-010` – `HU-VIS-050` | `Implemented & Verified` |
-| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake | `HU-NET-010` – `HU-NET-060` | `Implemented & Verified` |
+| **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, client state machine | `HU-VIS-010` – `HU-VIS-070` | `Implemented & Verified` |
+| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle | `HU-NET-010` – `HU-NET-070` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
 ---
@@ -237,17 +237,44 @@
     **Then** `ErrorToast` becomes `Visibility::Visible` with `! <message>` and automatically hides after `2.5` seconds (`TOAST_DURATION_SECS`).
 * **Traceability:** `crates/client_bevy/src/hud.rs` (`HudPlugin`, `TopBarHud`, `ErrorToast`, `StatusBar`, `format_milli`), `crates/client_bevy/src/sim.rs` (`HudToast`), test `formats_milli_units_cleanly`.
 
-#### `HU-VIS-050` — Multi-Mode Client CLI Launcher (`--solo`, `--host`, `--join`)
+#### `HU-VIS-050` — Multi-Mode Client CLI Launcher (`MainMenu`, `--solo`, `--host`, `--join`)
 * **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
-* **Story:** **As a** player, **I want** to launch `client_bevy` in solo play, host-client co-op, or remote client join mode from the command line with custom planet profiles and debug trace paths, **so that** single-player and co-op sessions use the exact same client binary.
+* **Story:** **As a** player, **I want** `client_bevy` to open in `AppState::MainMenu` when launched without mode flags while supporting `--solo`, `--host`, and `--join` CLI fast-paths directly into a session, **so that** players get a clean menu flow by default without losing headless/co-op CLI launch workflows.
 * **Acceptance Criteria (Gherkin):**
   * **Given** CLI arguments passed to `parse_args_from`,  
-    **When** `--solo` (or no mode flag), `--host [--port 5000] [--bind 0.0.0.0] [--name P1]`, or `--join <ip:port> [--name Peer] [--client-id <u64>]` is supplied,  
-    **Then** `ClientCli` configures `LaunchMode` and sets a descriptive window title (`[SOLO]`, `[HOST :port]`, or `[JOIN addr]`).
+    **When** no mode flag is given,  
+    **Then** `ClientCli` configures `LaunchMode::MainMenu` (`AppState::MainMenu`), whereas `--solo`, `--host [--port 5000] [--bind 0.0.0.0] [--name P1]`, or `--join <ip:port> [--name Peer] [--client-id <u64>]` configure `LaunchMode::Solo`/`Host`/`Join` and jump straight to `AppState::InGame` or `AppState::Connecting` with descriptive window titles (`[SOLO]`, `[HOST :port]`, or `[JOIN addr]`).
   * **Given** conflicting mode flags (e.g. `--host` combined with `--join` or `--solo`),  
     **When** `parse_args_from` runs,  
     **Then** it rejects the invocation with a clear error message.
 * **Traceability:** `crates/client_bevy/src/cli.rs` (`ClientCli`, `LaunchMode`, `parse_args_from`), `crates/client_bevy/src/main.rs`, tests `parses_solo_host_and_join_modes`, `rejects_conflicting_mode_flags`.
+
+#### `HU-VIS-060` — Hierarchical Client State Machine (`AppState`, `MenuScreen`, `PlayState`, `ActiveSessionConfig`)
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** a Bevy `0.20` hierarchical state machine separating `MainMenu`, `Connecting`, and `InGame` with scoped `MenuScreen` and `PlayState` sub-states and an `ActiveSessionConfig` resource, **so that** menus, connection handshakes, gameplay, and pause overlays transition cleanly without redundant `OnEnter`/`OnExit` churn.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `StatePlugin` registered on `client_bevy`,  
+    **When** `AppState` is `MainMenu`,  
+    **Then** `State<MenuScreen>` exists (`Home`, `NewGame`, `LoadGame`, `Multiplayer`, `Mods`, `Settings`, `About`) and `State<PlayState>` does not exist.
+  * **Given** `AppState` transitions into `InGame` (via `NextState::set_if_different`),  
+    **When** `OnEnter(AppState::InGame)` executes,  
+    **Then** `State<PlayState>` exists (`Running` / `Paused`), `State<MenuScreen>` is removed, and `InGameEnterSet::PrepareSession` hydrates `LocalSimWorld` and `NetSessionState` from `ActiveSessionConfig` before `InGameEnterSet::SpawnView` runs.
+* **Traceability:** `crates/client_bevy/src/state.rs` (`AppState`, `MenuScreen`, `PlayState`, `ActiveSessionConfig`, `SessionWorldSource`, `InGameEnterSet`, `StatePlugin`), test `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`.
+
+#### `HU-VIS-070` — Scoped `InGame` Map, Camera, Input, HUD & Pause Lifecycle Teardown
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player switching between matches or pausing, **I want** tilemaps and HUD to spawn on `OnEnter(AppState::InGame)` and despawn cleanly on `OnExit(AppState::InGame)` while keeping one persistent `MainCamera` and pausing only local world input during co-op, **so that** repeated sessions never leak entities or stale caches and multiplayer stays synchronized when paused.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MainCamera` (`Camera2d`) spawned once at `Startup`,  
+    **When** entering `AppState::InGame`,  
+    **Then** `recenter_camera_on_enter` centers `MainCamera` on the active map and resets zoom to `DEFAULT_ZOOM_SCALE`, `spawn_tilemaps` spawns the 3 layers and `DespawnOnExit(AppState::InGame)` tiles, and `spawn_hud` spawns `TopBarHud`, `ErrorToast`, and `StatusBar`.
+  * **Given** `PlayState::Paused` while `AppState::InGame`,  
+    **When** frames and fixed ticks run,  
+    **Then** `camera_controls`, `InputPlugin`, and `run_solo_sim_tick` are gated off in Solo mode, whereas Host/Join multiplayer continues ticking and mirroring incoming network updates with local world input blocked.
+  * **Given** `AppState` exits `InGame` back to `MainMenu`,  
+    **When** `OnExit(AppState::InGame)` finishes,  
+    **Then** all tilemap layers/tiles, `PeerCursorLabel`s, and HUD nodes are despawned, `TerrainLayerEpoch`, `BuildingLayerMirror`, `OverlayLayerMirror`, `PeerLabelEntities`, `HoveredTile`, `PendingCommands`, `HudToast`, `ConduitDragState`, and `SelectedTool` are reset, and `MainCamera` persists cleanly.
+* **Traceability:** `crates/client_bevy/src/camera.rs`, `map.rs`, `hud.rs`, `input.rs`, `sim.rs`, test `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`, `brp-visual-smoke`.
 
 ---
 
@@ -325,6 +352,21 @@
     **Then** the server sends `JoinRejected { reason }` over `ReliableOrderedChannel`, refuses `WorldSnapshot`, `PlayerId` allocation, and commands, and disconnects the rejected peer cleanly after packet flush.
 * **Traceability:** `crates/net_protocol/src/messages.rs` (`ClientHello`, `JoinRejected`), `crates/server_headless/src/lib.rs` (`ServerModPolicy`, `handle_client_hello`, `evict_rejected_peers`), `crates/client_bevy/src/net.rs` (`recv_join_rejected`), tests `protocol_plugin_registers_messages_and_channels`, `client_hello_and_join_rejected_postcard_round_trip`, `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot`.
 
+#### `HU-NET-070` — Unconditional Lightyear Plugin Registration & Dynamic Session Lifecycle
+* **Epic:** `EP-NET` | **Crate:** `client_bevy`, `server_headless`, `net_protocol` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player switching seamlessly between Solo, Host Co-op, and Join Co-op sessions from the client UI, **I want** Lightyear client/server plugins and `AuthoritativeServerPlugin` registered unconditionally at startup with dynamic session spawn on connect/enter and full socket/entity/resource teardown on exit, **so that** hosting, joining, and returning to the main menu never leak sockets or entities.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `ServerPlugins`, `ClientPlugins`, `ProtocolPlugin`, and `AuthoritativeServerPlugin` registered unconditionally at `App` build time,  
+    **When** `AuthoritativeSimWorld` is absent (`MainMenu`, `Solo`, `Join`),  
+    **Then** all `AuthoritativeServerPlugin` systems remain completely dormant via `.run_if(resource_exists::<AuthoritativeSimWorld>)`.
+  * **Given** a `Join` session entering `AppState::Connecting`,  
+    **When** a verified `WorldSnapshot` arrives,  
+    **Then** `AppState` transitions via `NextState::set_if_different(AppState::InGame)` preserving the connected `RemoteUdpClient`, whereas `JoinRejected` or cancellation transitions back to `MainMenu` and tears down client entities cleanly.
+  * **Given** an active `Host` or `Join` session exiting `AppState::InGame`,  
+    **When** `teardown_network_session` runs,  
+    **Then** `Disconnect`/`Stop`/`Unlink` trigger, all `Client`/`ClientOf`/`Server` entities despawn, `AuthoritativeSimWorld` is removed, `ConnectedPeerRegistry`/`NetworkingMetadata`/`NetSessionState` reset, and the Host UDP port is immediately rebindable.
+* **Traceability:** `crates/client_bevy/src/main.rs` (`configure_client_gameplay_app`), `crates/client_bevy/src/net.rs` (`ClientNetPlugin`, `start_joining_session`, `prepare_ingame_session`, `teardown_network_session`), `crates/server_headless/src/lib.rs` (`teardown_authoritative_server`), `crates/net_protocol/src/debug_jsonl.rs` (`JsonlDesyncLogger::set_role`), tests `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`, `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit`.
+
 ---
 
 ### Epic `EP-DEV`: Developer Observability & Non-Functional Requirements (`NFR-*`)
@@ -380,12 +422,15 @@
 | **`HU-VIS-030`** | Hotkeys `1`–`4` & Conduit Drag-Paint | `client_bevy/src/input.rs` (`orthogonal_path_steps`) | `input::tests::orthogonal_drag_path_is_four_connected_without_gaps` |
 | **`HU-VIS-040`** | Economy HUD, Inspector & Toasts | `client_bevy/src/hud.rs`, `sim.rs` (`HudToast`) | `hud::tests::formats_milli_units_cleanly` |
 | **`HU-VIS-050`** | Multi-Mode Client CLI Launcher | `client_bevy/src/cli.rs`, `client_bevy/src/main.rs` | `cli::tests::parses_solo_host_and_join_modes` |
+| **`HU-VIS-060`** | Hierarchical Client State Machine | `client_bevy/src/state.rs` (`AppState`, `MenuScreen`, `PlayState`) | `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources` |
+| **`HU-VIS-070`** | Scoped `InGame` View & Pause Lifecycle | `client_bevy/src/{camera,map,hud,input,sim}.rs` | `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources` |
 | **`HU-NET-010`** | Dual-Channel Lightyear Wire Protocol | `net_protocol/src/lib.rs`, `channels.rs`, `messages.rs` | `net_protocol::tests::protocol_plugin_registers_messages_and_channels` |
 | **`HU-NET-020`** | Authoritative Server & Race Tie-Break | `server_headless/src/lib.rs`, `src/main.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-030`** | Initial & Late-Join Snapshot Sync | `server_headless/src/lib.rs`, `client_bevy/src/net.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-040`** | 15 Hz Peer `@` Cursors & `[Name]` Tags | `net_protocol`, `server_headless`, `client_bevy/src/map.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-050`** | 50-Tick Checksums & JSONL Logging | `net_protocol/src/debug_jsonl.rs`, `server_headless`, `net.rs` | `debug_jsonl::tests::jsonl_logger_writes_valid_single_line_records`, `coop_lockstep` |
 | **`HU-NET-060`** | `ClientHello` Mod Hash & `JoinRejected` | `net_protocol/src/messages.rs`, `server_headless`, `client_bevy/src/net.rs` | `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot` |
+| **`HU-NET-070`** | Dynamic Session Spawn & Teardown | `client_bevy/src/{main,net}.rs`, `server_headless/src/lib.rs` | `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit` |
 | **`HU-DEV-010`** | Feature-Gated `dev-brp` Smoke Check | `client_bevy/src/main.rs`, `brp-visual-smoke/SKILL.md` | `cargo check -p client_bevy --features dev-brp` |
 | **`NFR-DET-010`** | Cross-Platform Determinism | `crates/sim_core`, `crates/net_protocol` | `sim-determinism-gate`, `sim_core/tests/parity.rs` |
 | **`NFR-REL-010`** | Crate Isolation & Read-Only Mirror | `Cargo.toml`, `client_bevy/src/sim.rs` | `cargo check --workspace` |

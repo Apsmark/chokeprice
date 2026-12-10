@@ -100,6 +100,11 @@ impl JsonlDesyncLogger {
         Ok(Self::disabled(role, peer_id))
     }
 
+    /// Update the logged `role` when transitioning dynamically between Solo/Host and Join sessions.
+    pub fn set_role(&mut self, role: DesyncLogRole) {
+        self.role = role;
+    }
+
     /// Update the logged `peer_id` label once assigned by the authoritative host.
     pub fn set_peer_id(&mut self, peer_id: impl Into<String>) {
         self.peer_id = peer_id.into();

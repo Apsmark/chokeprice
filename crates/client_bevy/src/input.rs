@@ -7,6 +7,7 @@ use sim_core::{BuildingKind, PlayerCommand, TilePos as SimTilePos};
 
 use crate::map::{HoveredTile, update_hovered_tile};
 use crate::sim::PendingCommands;
+use crate::state::{AppState, PlayState};
 
 /// Currently selected construction tool bound to hotkeys `1`–`4`.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +42,23 @@ impl Plugin for InputPlugin {
                 (handle_tool_hotkeys, handle_build_mouse_input)
                     .chain()
                     .in_set(InputSystems)
-                    .after(update_hovered_tile),
-            );
+                    .after(update_hovered_tile)
+                    .run_if(in_state(AppState::InGame).and_then(in_state(PlayState::Running))),
+            )
+            .add_systems(OnEnter(PlayState::Paused), clear_conduit_drag)
+            .add_systems(OnExit(AppState::InGame), cleanup_input_on_exit);
     }
+}
+
+fn clear_conduit_drag(mut drag: ResMut<ConduitDragState>) {
+    drag.active = false;
+    drag.last_tile = None;
+}
+
+fn cleanup_input_on_exit(mut drag: ResMut<ConduitDragState>, mut selected: ResMut<SelectedTool>) {
+    drag.active = false;
+    drag.last_tile = None;
+    *selected = SelectedTool::default();
 }
 
 fn handle_tool_hotkeys(

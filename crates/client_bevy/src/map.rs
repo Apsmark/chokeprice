@@ -23,6 +23,7 @@ use crate::camera::MainCamera;
 use crate::input::SelectedTool;
 use crate::net::NetSessionState;
 use crate::sim::LocalSimWorld;
+use crate::state::{AppState, InGameEnterSet};
 
 /// Z depth for Layer 0: terrain diamond floor.
 pub const LAYER_TERRAIN_Z: f32 = 0.0;
@@ -62,19 +63,19 @@ pub struct HoveredTile(pub Option<TilePos>);
 
 /// Tracks the last `LocalSimWorld::snapshot_epoch` rendered into `TerrainTilemap`.
 #[derive(Resource, Default)]
-struct TerrainLayerEpoch(u64);
+pub(crate) struct TerrainLayerEpoch(pub(crate) u64);
 
 /// Cached mirror of spawned tiles on Layer 1 (`BuildingTilemap`) keyed by `(x, y)`.
 #[derive(Resource, Default)]
-struct BuildingLayerMirror(BTreeMap<(u32, u32), (u32, Color)>);
+pub(crate) struct BuildingLayerMirror(pub(crate) BTreeMap<(u32, u32), (u32, Color)>);
 
 /// Cached mirror of spawned tiles on Layer 2 (`OverlayTilemap`) keyed by `(x, y)`.
 #[derive(Resource, Default)]
-struct OverlayLayerMirror(BTreeMap<(u32, u32), (u32, Color)>);
+pub(crate) struct OverlayLayerMirror(pub(crate) BTreeMap<(u32, u32), (u32, Color)>);
 
 /// Active Layer 2 `Text2d` label entities keyed by `PlayerId`.
 #[derive(Resource, Default)]
-struct PeerLabelEntities(BTreeMap<PlayerId, Entity>);
+pub(crate) struct PeerLabelEntities(pub(crate) BTreeMap<PlayerId, Entity>);
 
 /// Shared tile size (`64x32` px) matching `chokeprice_iso_atlas.png`.
 pub const fn tile_size() -> TilemapTileSize {
@@ -146,7 +147,10 @@ impl Plugin for IsometricMapPlugin {
             .init_resource::<BuildingLayerMirror>()
             .init_resource::<OverlayLayerMirror>()
             .init_resource::<PeerLabelEntities>()
-            .add_systems(Startup, spawn_tilemaps)
+            .add_systems(
+                OnEnter(AppState::InGame),
+                spawn_tilemaps.in_set(InGameEnterSet::SpawnView),
+            )
             .add_systems(
                 Update,
                 (
@@ -157,38 +161,60 @@ impl Plugin for IsometricMapPlugin {
                     sync_peer_cursor_labels,
                 )
                     .chain()
-                    .after(crate::camera::camera_controls),
-            );
+                    .after(crate::camera::camera_controls)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(OnExit(AppState::InGame), cleanup_map_on_exit);
     }
 }
 
-fn spawn_tilemaps(mut commands: Commands, asset_server: Res<AssetServer>, sim: Res<LocalSimWorld>) {
-    let atlas_handle: Handle<Image> = asset_server.load(ATLAS_ASSET_PATH);
-    let size = map_size_from_world(&sim);
-    let tile_sz = tile_size();
-    let grid_sz = grid_size();
-
-    // Layer 0 (Z = 0.0): Terrain diamonds mirrored read-only from `SimWorld`.
-    let terrain_entity = commands.spawn_empty().id();
-    let mut terrain_storage = TileStorage::empty(size);
+fn spawn_terrain_tiles(
+    commands: &mut Commands,
+    terrain_entity: Entity,
+    sim: &LocalSimWorld,
+    size: TilemapSize,
+) -> TileStorage {
+    let mut storage = TileStorage::empty(size);
     for (sim_pos, terrain) in sim.world().terrain().iter() {
         let pos = TilePos {
             x: sim_pos.x,
             y: sim_pos.y,
         };
         let tile_entity = commands
-            .spawn(TileBundle {
-                position: pos,
-                texture_index: TileTextureIndex(terrain_tile_index(terrain)),
-                tilemap_id: TilemapId(terrain_entity),
-                ..Default::default()
-            })
+            .spawn((
+                DespawnOnExit(AppState::InGame),
+                TileBundle {
+                    position: pos,
+                    texture_index: TileTextureIndex(terrain_tile_index(terrain)),
+                    tilemap_id: TilemapId(terrain_entity),
+                    ..Default::default()
+                },
+            ))
             .id();
-        terrain_storage.set(&pos, tile_entity);
+        storage.set(&pos, tile_entity);
     }
+    storage
+}
+
+fn spawn_tilemaps(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    sim: Res<LocalSimWorld>,
+    mut epoch: ResMut<TerrainLayerEpoch>,
+) {
+    let atlas_handle: Handle<Image> = asset_server.load(ATLAS_ASSET_PATH);
+    let size = map_size_from_world(&sim);
+    let tile_sz = tile_size();
+    let grid_sz = grid_size();
+    epoch.0 = sim.snapshot_epoch();
+
+    // Layer 0 (Z = 0.0): Terrain diamonds mirrored read-only from `SimWorld`.
+    let terrain_entity = commands.spawn_empty().id();
+    let terrain_storage = spawn_terrain_tiles(&mut commands, terrain_entity, &sim, size);
     commands.entity(terrain_entity).insert((
         Name::new("TerrainTilemap"),
         TerrainLayer,
+        DespawnOnExit(AppState::InGame),
         TilemapBundle {
             grid_size: grid_sz,
             map_type: MAP_TYPE,
@@ -208,6 +234,7 @@ fn spawn_tilemaps(mut commands: Commands, asset_server: Res<AssetServer>, sim: R
     commands.entity(building_entity).insert((
         Name::new("BuildingTilemap"),
         BuildingLayer,
+        DespawnOnExit(AppState::InGame),
         TilemapBundle {
             grid_size: grid_sz,
             map_type: MAP_TYPE,
@@ -227,6 +254,7 @@ fn spawn_tilemaps(mut commands: Commands, asset_server: Res<AssetServer>, sim: R
     commands.entity(overlay_entity).insert((
         Name::new("OverlayTilemap"),
         OverlayLayer,
+        DespawnOnExit(AppState::InGame),
         TilemapBundle {
             grid_size: grid_sz,
             map_type: MAP_TYPE,
@@ -239,6 +267,34 @@ fn spawn_tilemaps(mut commands: Commands, asset_server: Res<AssetServer>, sim: R
             ..Default::default()
         },
     ));
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cleanup_map_on_exit(
+    mut commands: Commands,
+    mut layer_q: Query<
+        (Entity, &mut TileStorage),
+        Or<(With<TerrainLayer>, With<BuildingLayer>, With<OverlayLayer>)>,
+    >,
+    mut epoch: ResMut<TerrainLayerEpoch>,
+    mut building_mirror: ResMut<BuildingLayerMirror>,
+    mut overlay_mirror: ResMut<OverlayLayerMirror>,
+    mut label_entities: ResMut<PeerLabelEntities>,
+    mut hovered: ResMut<HoveredTile>,
+) {
+    for (layer_entity, mut storage) in &mut layer_q {
+        for tile_entity in storage.drain() {
+            commands.entity(tile_entity).try_despawn();
+        }
+        commands.entity(layer_entity).try_despawn();
+    }
+    for (_, entity) in core::mem::take(&mut label_entities.0) {
+        commands.entity(entity).try_despawn();
+    }
+    epoch.0 = 0;
+    building_mirror.0.clear();
+    overlay_mirror.0.clear();
+    hovered.0 = None;
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -281,34 +337,18 @@ fn sync_terrain_on_snapshot(
     let new_size = map_size_from_world(&sim);
 
     if let Ok((terrain_entity, mut storage, mut size)) = terrain_q.single_mut() {
-        for entity in storage.iter().flatten() {
-            commands.entity(*entity).despawn();
+        for entity in storage.drain() {
+            commands.entity(entity).try_despawn();
         }
-        let mut next_storage = TileStorage::empty(new_size);
-        for (sim_pos, terrain) in sim.world().terrain().iter() {
-            let pos = TilePos {
-                x: sim_pos.x,
-                y: sim_pos.y,
-            };
-            let tile_entity = commands
-                .spawn(TileBundle {
-                    position: pos,
-                    texture_index: TileTextureIndex(terrain_tile_index(terrain)),
-                    tilemap_id: TilemapId(terrain_entity),
-                    ..Default::default()
-                })
-                .id();
-            next_storage.set(&pos, tile_entity);
-        }
-        *storage = next_storage;
+        *storage = spawn_terrain_tiles(&mut commands, terrain_entity, &sim, new_size);
         *size = new_size;
     }
 
     if let Ok((mut storage, mut size)) = building_q.single_mut()
         && *size != new_size
     {
-        for entity in storage.iter().flatten() {
-            commands.entity(*entity).despawn();
+        for entity in storage.drain() {
+            commands.entity(entity).try_despawn();
         }
         *storage = TileStorage::empty(new_size);
         *size = new_size;
@@ -318,8 +358,8 @@ fn sync_terrain_on_snapshot(
     if let Ok((mut storage, mut size)) = overlay_q.single_mut()
         && *size != new_size
     {
-        for entity in storage.iter().flatten() {
-            commands.entity(*entity).despawn();
+        for entity in storage.drain() {
+            commands.entity(entity).try_despawn();
         }
         *storage = TileStorage::empty(new_size);
         *size = new_size;
@@ -369,16 +409,15 @@ fn sync_building_layer(
     mut commands: Commands,
     sim: Res<LocalSimWorld>,
     mut mirror: ResMut<BuildingLayerMirror>,
-    mut layer_q: Query<(Entity, &mut TileStorage), With<BuildingLayer>>,
+    mut layer_q: Query<(Entity, Ref<BuildingLayer>, &mut TileStorage)>,
     mut tile_q: Query<(&mut TileTextureIndex, &mut TileColor)>,
 ) {
-    if !sim.is_changed() {
-        return;
-    }
-
-    let Ok((layer_entity, mut storage)) = layer_q.single_mut() else {
+    let Ok((layer_entity, layer_meta, mut storage)) = layer_q.single_mut() else {
         return;
     };
+    if !sim.is_changed() && !layer_meta.is_added() {
+        return;
+    }
 
     let mut desired = BTreeMap::new();
     for (&pos, building) in sim.world().buildings() {
@@ -406,17 +445,22 @@ fn sync_overlay_layer(
     selected: Res<SelectedTool>,
     session: Option<Res<NetSessionState>>,
     mut mirror: ResMut<OverlayLayerMirror>,
-    mut layer_q: Query<(Entity, &mut TileStorage), With<OverlayLayer>>,
+    mut layer_q: Query<(Entity, Ref<OverlayLayer>, &mut TileStorage)>,
     mut tile_q: Query<(&mut TileTextureIndex, &mut TileColor)>,
 ) {
-    let session_changed = session.as_ref().is_some_and(|s| s.is_changed());
-    if !sim.is_changed() && !hovered.is_changed() && !selected.is_changed() && !session_changed {
-        return;
-    }
-
-    let Ok((layer_entity, mut storage)) = layer_q.single_mut() else {
+    let Ok((layer_entity, layer_meta, mut storage)) = layer_q.single_mut() else {
         return;
     };
+
+    let session_changed = session.as_ref().is_some_and(|s| s.is_changed());
+    if !sim.is_changed()
+        && !hovered.is_changed()
+        && !selected.is_changed()
+        && !session_changed
+        && !layer_meta.is_added()
+    {
+        return;
+    }
 
     let mut desired = BTreeMap::new();
 
@@ -478,13 +522,14 @@ fn sync_peer_cursor_labels(
     mut commands: Commands,
     sim: Res<LocalSimWorld>,
     session: Option<Res<NetSessionState>>,
+    overlay_added: Query<(), Added<OverlayLayer>>,
     mut label_entities: ResMut<PeerLabelEntities>,
     mut label_q: Query<(&mut Text2d, &mut TextColor, &mut Transform), With<PeerCursorLabel>>,
 ) {
     let Some(session) = session else {
         return;
     };
-    if !session.is_changed() && !sim.is_changed() {
+    if !session.is_changed() && !sim.is_changed() && overlay_added.is_empty() {
         return;
     }
 
@@ -536,7 +581,7 @@ fn sync_peer_cursor_labels(
         .collect();
     for id in stale {
         if let Some(entity) = label_entities.0.remove(&id) {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
     }
 
@@ -554,6 +599,7 @@ fn sync_peer_cursor_labels(
                 .spawn((
                     Name::new(format!("PeerCursorLabel_{}", player_id.0)),
                     PeerCursorLabel(player_id.0),
+                    DespawnOnExit(AppState::InGame),
                     Text2d::new(text),
                     TextFont {
                         font: FontSource::default(),
@@ -603,7 +649,7 @@ fn diff_sync_tilemap_layer(
         if !desired.contains_key(&(x, y)) {
             let pos = TilePos { x, y };
             if let Some(entity) = storage.checked_remove(&pos) {
-                commands.entity(entity).despawn();
+                commands.entity(entity).try_despawn();
             }
         }
     }
@@ -623,13 +669,16 @@ fn diff_sync_tilemap_layer(
             }
             None => {
                 let tile_entity = commands
-                    .spawn(TileBundle {
-                        position: pos,
-                        texture_index: TileTextureIndex(tex_idx),
-                        color: TileColor(color),
-                        tilemap_id: TilemapId(tilemap_entity),
-                        ..Default::default()
-                    })
+                    .spawn((
+                        DespawnOnExit(AppState::InGame),
+                        TileBundle {
+                            position: pos,
+                            texture_index: TileTextureIndex(tex_idx),
+                            color: TileColor(color),
+                            tilemap_id: TilemapId(tilemap_entity),
+                            ..Default::default()
+                        },
+                    ))
                     .id();
                 storage.set(&pos, tile_entity);
             }

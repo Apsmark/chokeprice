@@ -10,6 +10,7 @@ use crate::input::SelectedTool;
 use crate::map::HoveredTile;
 use crate::net::{NetSessionState, SyncStatus};
 use crate::sim::{HudToast, LocalSimWorld};
+use crate::state::{AppState, InGameEnterSet};
 
 /// Marker component for the top-bar HUD container.
 #[derive(Component, Reflect, Default)]
@@ -64,7 +65,10 @@ impl Plugin for HudPlugin {
             .register_type::<ToastText>()
             .register_type::<StatusBarRoot>()
             .register_type::<StatusBarText>()
-            .add_systems(Startup, spawn_hud)
+            .add_systems(
+                OnEnter(AppState::InGame),
+                spawn_hud.in_set(InGameEnterSet::SpawnView),
+            )
             .add_systems(
                 Update,
                 (
@@ -73,7 +77,8 @@ impl Plugin for HudPlugin {
                     update_top_bar_net_status,
                     update_error_toast,
                     update_status_bar,
-                ),
+                )
+                    .run_if(in_state(AppState::InGame)),
             );
     }
 }
@@ -83,6 +88,7 @@ fn spawn_hud(
     sim: Res<LocalSimWorld>,
     selected: Res<SelectedTool>,
     session: Option<Res<NetSessionState>>,
+    toast: Res<HudToast>,
 ) {
     let treasury = sim.world().treasury();
     let initial_credits = format_credits_banner(
@@ -92,11 +98,16 @@ fn spawn_hud(
     );
     let initial_tool = format_tool_banner(selected.0);
     let (initial_net_text, initial_net_color) = format_net_status(session.as_deref());
+    let (initial_toast_vis, initial_toast_text) = match &toast.message {
+        Some(msg) => (Visibility::Visible, format!("! {msg}")),
+        None => (Visibility::Hidden, String::new()),
+    };
 
     // Top-bar HUD: Planet name + Credits, active building tool, and top-right Peer/Sync status.
     commands.spawn((
         Name::new("TopBarHud"),
         TopBarRoot,
+        DespawnOnExit(AppState::InGame),
         Hovered::default(),
         Node {
             position_type: PositionType::Absolute,
@@ -155,7 +166,8 @@ fn spawn_hud(
     commands.spawn((
         Name::new("ErrorToast"),
         ToastRoot,
-        Visibility::Hidden,
+        DespawnOnExit(AppState::InGame),
+        initial_toast_vis,
         Node {
             position_type: PositionType::Absolute,
             top: px(60.0),
@@ -170,7 +182,7 @@ fn spawn_hud(
         children![(
             Name::new("ErrorToastText"),
             ToastText,
-            Text::new(""),
+            Text::new(initial_toast_text),
             TextFont {
                 font: FontSource::default(),
                 font_size: FontSize::Px(14.0),
@@ -184,6 +196,7 @@ fn spawn_hud(
     commands.spawn((
         Name::new("StatusBar"),
         StatusBarRoot,
+        DespawnOnExit(AppState::InGame),
         Hovered::default(),
         Node {
             position_type: PositionType::Absolute,

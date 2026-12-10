@@ -9,6 +9,7 @@ mod input;
 mod map;
 mod net;
 mod sim;
+mod state;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,8 @@ use bevy_ecs_tilemap::TilemapPlugin;
 use lightyear::prelude::client::ClientPlugins;
 use lightyear::prelude::server::ServerPlugins;
 use net_protocol::{JsonlDesyncLogger, ProtocolPlugin, lightyear_tick_duration};
-use sim_core::{PlanetProfile, SimWorld};
+use server_headless::AuthoritativeServerPlugin;
+use sim_core::PlanetProfile;
 
 #[cfg(feature = "dev-brp")]
 use bevy::remote::RemotePlugin;
@@ -32,8 +34,9 @@ use crate::cli::{LaunchMode, ParseCliOutcome, parse_env_args, usage_string};
 use crate::hud::HudPlugin;
 use crate::input::InputPlugin;
 use crate::map::IsometricMapPlugin;
-use crate::net::{ClientNetPlugin, SessionMode};
+use crate::net::ClientNetPlugin;
 use crate::sim::{LocalSimWorld, PLANET_PROFILE_ASSET_PATH, SimPlugin};
+use crate::state::{ActiveSessionConfig, AppState, StatePlugin};
 
 /// Deep Martian dusk backdrop behind the isometric diamond.
 const CLEAR_COLOR: Color = Color::srgb(0.08, 0.05, 0.05);
@@ -82,6 +85,33 @@ fn has_required_assets(dir: &Path) -> bool {
     dir.join(atlas::ATLAS_ASSET_PATH).is_file() && dir.join(PLANET_PROFILE_ASSET_PATH).is_file()
 }
 
+pub(crate) fn configure_client_gameplay_app(
+    app: &mut App,
+    initial_state: AppState,
+    session_config: ActiveSessionConfig,
+    logger: JsonlDesyncLogger,
+) {
+    let initial_world = session_config.world_source.build_world();
+    let tick_duration = lightyear_tick_duration();
+
+    app.insert_resource(logger)
+        .insert_resource(LocalSimWorld::new(initial_world))
+        .insert_resource(session_config)
+        .add_plugins((
+            ServerPlugins { tick_duration },
+            ClientPlugins { tick_duration },
+            ProtocolPlugin,
+            AuthoritativeServerPlugin,
+            StatePlugin { initial_state },
+            SimPlugin,
+            ClientNetPlugin,
+            InputPlugin,
+            CameraControlsPlugin,
+            IsometricMapPlugin,
+            HudPlugin,
+        ));
+}
+
 fn main() -> ExitCode {
     let cli = match parse_env_args() {
         Ok(ParseCliOutcome::Help) => {
@@ -113,7 +143,7 @@ fn main() -> ExitCode {
     };
 
     let initial_peer_label = match &cli.mode {
-        LaunchMode::Solo => "solo",
+        LaunchMode::MainMenu | LaunchMode::Solo => "solo",
         LaunchMode::Host { name, .. } | LaunchMode::Join { name, .. } => name.as_str(),
     };
     let logger = match JsonlDesyncLogger::from_path_or_env(
@@ -128,8 +158,22 @@ fn main() -> ExitCode {
         }
     };
 
-    let sim_world = SimWorld::new(profile);
-    let session_mode = SessionMode::from(&cli.mode);
+    let initial_state = match &cli.mode {
+        LaunchMode::MainMenu => AppState::MainMenu,
+        LaunchMode::Solo | LaunchMode::Host { .. } => AppState::InGame,
+        LaunchMode::Join { .. } => AppState::Connecting,
+    };
+    let session_config = match &cli.mode {
+        LaunchMode::MainMenu | LaunchMode::Solo => ActiveSessionConfig::solo_profile(profile),
+        LaunchMode::Host { bind_addr, name } => {
+            ActiveSessionConfig::host_profile(profile, *bind_addr, name.clone())
+        }
+        LaunchMode::Join {
+            server_addr,
+            name,
+            client_id,
+        } => ActiveSessionConfig::join(profile, *server_addr, name.clone(), *client_id),
+    };
     let window_title = cli.window_title();
     let assets_file_path = assets_dir.to_string_lossy().into_owned();
 
@@ -154,40 +198,529 @@ fn main() -> ExitCode {
     let default_plugins = default_plugins.set(lightyear::prelude::lightyear_debug_log_plugin());
 
     app.insert_resource(ClearColor(CLEAR_COLOR))
-        .insert_resource(logger)
-        .insert_resource(LocalSimWorld::new(sim_world.clone()))
         .add_plugins((default_plugins, TilemapPlugin));
 
-    let tick_duration = lightyear_tick_duration();
-    match &session_mode {
-        SessionMode::Solo => {}
-        SessionMode::Host { .. } => {
-            app.add_plugins((
-                ServerPlugins { tick_duration },
-                ClientPlugins { tick_duration },
-                ProtocolPlugin,
-            ));
-        }
-        SessionMode::Join { .. } => {
-            app.add_plugins((ClientPlugins { tick_duration }, ProtocolPlugin));
-        }
-    }
-
-    app.add_plugins((
-        SimPlugin,
-        ClientNetPlugin {
-            mode: session_mode,
-            initial_world: Some(sim_world),
-        },
-        InputPlugin,
-        CameraControlsPlugin,
-        IsometricMapPlugin,
-        HudPlugin,
-    ));
+    configure_client_gameplay_app(&mut app, initial_state, session_config, logger);
 
     #[cfg(feature = "dev-brp")]
     app.add_plugins((RemotePlugin::default(), BrpExtrasPlugin));
 
     app.run();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use bevy::ecs::observer::Observer;
+    use bevy::ecs::resource::IsResource;
+    use bevy::state::app::StatesPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use bevy_ecs_tilemap::prelude::TilePos;
+    use lightyear::connection::network_topology::{NetworkTopology, NetworkingMetadata};
+    use lightyear::prelude::server::{ClientOf, Server};
+    use lightyear::prelude::{Client, LocalAddr};
+    use net_protocol::DesyncLogRole;
+    use server_headless::{AuthoritativeSimWorld, ConnectedPeerRegistry};
+    use sim_core::{BuildingKind, PlayerCommand, PlayerId};
+
+    use crate::camera::MainCamera;
+    use crate::hud::{StatusBarRoot, ToastRoot, TopBarRoot};
+    use crate::map::{
+        BuildingLayer, BuildingLayerMirror, HoveredTile, OverlayLayer, OverlayLayerMirror,
+        PeerLabelEntities, TerrainLayer, TerrainLayerEpoch,
+    };
+    use crate::net::{NetSessionState, SessionMode};
+    use crate::sim::{HudToast, PendingCommands};
+    use crate::state::{MenuScreen, PlayState};
+
+    fn test_profile() -> PlanetProfile {
+        PlanetProfile {
+            id: "test_mars".to_owned(),
+            name: "Test Mars".to_owned(),
+            width: 16,
+            height: 16,
+            seed: 42,
+            iron_density_milli: 1_000,
+            silicon_density_milli: 800,
+            solar_efficiency_milli: 900,
+            starting_credits_milli: 2_000_000,
+        }
+    }
+
+    fn build_headless_client_app(profile: PlanetProfile) -> App {
+        let mut app = App::new();
+        let assets_file_path = resolve_assets_dir().to_string_lossy().into_owned();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            AssetPlugin {
+                file_path: assets_file_path,
+                ..default()
+            },
+            bevy::input::InputPlugin,
+        ))
+        .init_asset::<Image>()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )));
+
+        let session_config = ActiveSessionConfig::solo_profile(profile);
+        let logger = JsonlDesyncLogger::disabled(DesyncLogRole::Host, "test");
+        configure_client_gameplay_app(&mut app, AppState::MainMenu, session_config, logger);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    fn non_resource_entities(app: &mut App) -> Vec<Entity> {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, Without<IsResource>>();
+        q.iter(app.world()).collect()
+    }
+
+    fn active_resource_names(app: &mut App) -> Vec<String> {
+        let mut q = app.world_mut().query_filtered::<Entity, With<IsResource>>();
+        let entities: Vec<Entity> = q.iter(app.world()).collect();
+        let mut names = Vec::new();
+        for entity in entities {
+            let component_names: Vec<String> = app
+                .world()
+                .inspect_entity(entity)
+                .expect("resource entity exists")
+                .map(|(_, info)| info.name().to_string())
+                .filter(|name| name != "bevy_ecs::resource::IsResource")
+                .collect();
+            if !component_names.is_empty() {
+                names.push(component_names.join(","));
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn count_with<C: Component>(app: &mut App) -> usize {
+        app.world_mut()
+            .query_filtered::<(), With<C>>()
+            .iter(app.world())
+            .count()
+    }
+
+    fn assert_clean_main_menu(
+        app: &mut App,
+        expected_camera: Entity,
+        baseline_non_resource: &[Entity],
+    ) {
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        assert_eq!(
+            app.world().resource::<State<MenuScreen>>().get(),
+            &MenuScreen::Home
+        );
+        assert!(app.world().get_resource::<State<PlayState>>().is_none());
+
+        // Persistent MainCamera + registered Bevy/Lightyear Observer entities match baseline identically.
+        let current_non_resource = non_resource_entities(app);
+        assert_eq!(current_non_resource.as_slice(), baseline_non_resource);
+        assert!(current_non_resource.contains(&expected_camera));
+
+        // Verify zero duplicate active resources on IsResource entities.
+        let res_names = active_resource_names(app);
+        let unique_res: std::collections::BTreeSet<&str> =
+            res_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            res_names.len(),
+            unique_res.len(),
+            "duplicate IsResource entries detected: {res_names:?}"
+        );
+
+        // Zero leaked tilemap/HUD/network entities or server state.
+        assert_eq!(count_with::<TerrainLayer>(app), 0);
+        assert_eq!(count_with::<BuildingLayer>(app), 0);
+        assert_eq!(count_with::<OverlayLayer>(app), 0);
+        assert_eq!(count_with::<TilePos>(app), 0);
+        assert_eq!(count_with::<TopBarRoot>(app), 0);
+        assert_eq!(count_with::<ToastRoot>(app), 0);
+        assert_eq!(count_with::<StatusBarRoot>(app), 0);
+        assert_eq!(count_with::<Server>(app), 0);
+        assert_eq!(count_with::<Client>(app), 0);
+        assert_eq!(count_with::<ClientOf>(app), 0);
+
+        assert!(
+            app.world()
+                .get_resource::<AuthoritativeSimWorld>()
+                .is_none()
+        );
+        assert!(app.world().resource::<ConnectedPeerRegistry>().is_empty());
+        assert!(
+            app.world()
+                .resource::<NetworkingMetadata>()
+                .peer_map
+                .is_empty()
+        );
+        assert_eq!(
+            app.world().resource::<NetworkingMetadata>().mode,
+            NetworkTopology::Undefined
+        );
+
+        assert_eq!(app.world().resource::<TerrainLayerEpoch>().0, 0);
+        assert!(app.world().resource::<BuildingLayerMirror>().0.is_empty());
+        assert!(app.world().resource::<OverlayLayerMirror>().0.is_empty());
+        assert!(app.world().resource::<PeerLabelEntities>().0.is_empty());
+        assert_eq!(app.world().resource::<HoveredTile>().0, None);
+        assert!(app.world().resource::<PendingCommands>().is_empty());
+        assert!(app.world().resource::<HudToast>().message.is_none());
+        assert_eq!(
+            app.world().resource::<NetSessionState>().mode,
+            SessionMode::Solo
+        );
+        assert!(!app.world().resource::<NetSessionState>().has_snapshot);
+    }
+
+    #[test]
+    fn repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources() {
+        let profile = test_profile();
+        let mut app = build_headless_client_app(profile.clone());
+
+        // Warm up time clock and verify initial MainMenu state.
+        app.update();
+        let cam_entities: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, With<MainCamera>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(cam_entities.len(), 1);
+        let cam_entity = cam_entities[0];
+        let baseline_non_resource = non_resource_entities(&mut app);
+        for &entity in &baseline_non_resource {
+            if entity != cam_entity {
+                assert!(
+                    app.world().get::<Observer>(entity).is_some(),
+                    "unexpected non-observer baseline entity {entity:?}"
+                );
+            }
+        }
+        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+
+        // 1. MainMenu -> Solo (InGame)
+        *app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::solo_profile(profile.clone());
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        assert_eq!(
+            app.world().resource::<State<PlayState>>().get(),
+            &PlayState::Running
+        );
+        assert!(app.world().get_resource::<State<MenuScreen>>().is_none());
+        assert!(
+            app.world()
+                .get_resource::<AuthoritativeSimWorld>()
+                .is_none()
+        );
+        assert_eq!(count_with::<TerrainLayer>(&mut app), 1);
+        assert_eq!(count_with::<BuildingLayer>(&mut app), 1);
+        assert_eq!(count_with::<OverlayLayer>(&mut app), 1);
+        assert_eq!(count_with::<TopBarRoot>(&mut app), 1);
+        assert_eq!(count_with::<ToastRoot>(&mut app), 1);
+        assert_eq!(count_with::<StatusBarRoot>(&mut app), 1);
+        assert_eq!(count_with::<TilePos>(&mut app), 16 * 16);
+
+        // Place a building and verify solo simulation advances.
+        let build_pos = app
+            .world()
+            .resource::<LocalSimWorld>()
+            .world()
+            .terrain()
+            .iter()
+            .find(|(_, terrain)| terrain.is_buildable())
+            .map(|(pos, _)| pos)
+            .expect("buildable tile exists");
+        app.world_mut().resource_mut::<PendingCommands>().push(
+            PlayerCommand::PlaceBuilding {
+                pos: build_pos,
+                kind: BuildingKind::Conduit,
+            },
+            false,
+        );
+        app.update();
+        assert!(
+            app.world()
+                .resource::<LocalSimWorld>()
+                .world()
+                .building_at(build_pos)
+                .is_some()
+        );
+        assert_eq!(app.world().resource::<BuildingLayerMirror>().0.len(), 1);
+
+        // Pausing Solo stops sim tick progression.
+        app.world_mut()
+            .resource_mut::<NextState<PlayState>>()
+            .set_if_different(PlayState::Paused);
+        app.update();
+        let paused_tick = app.world().resource::<LocalSimWorld>().world().tick();
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<LocalSimWorld>().world().tick(),
+            paused_tick
+        );
+
+        // 2. Solo -> MainMenu
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        app.update();
+        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        let menu_active_resources = active_resource_names(&mut app);
+
+        // 3. MainMenu -> Host (InGame)
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        *app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::host_profile(profile.clone(), host_addr, "HostP1");
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+
+        for _ in 0..20 {
+            app.update();
+            if app.world().resource::<NetSessionState>().has_snapshot {
+                break;
+            }
+        }
+        assert!(
+            app.world().resource::<NetSessionState>().has_snapshot,
+            "HostClient must connect and receive WorldSnapshot"
+        );
+        assert_eq!(
+            app.world().resource::<NetSessionState>().local_player_id,
+            Some(PlayerId(1))
+        );
+        assert!(
+            app.world()
+                .get_resource::<AuthoritativeSimWorld>()
+                .is_some()
+        );
+        assert_eq!(count_with::<Server>(&mut app), 1);
+        assert_eq!(count_with::<Client>(&mut app), 1);
+
+        let bound_host_addr = app
+            .world_mut()
+            .query_filtered::<&LocalAddr, With<Server>>()
+            .single(app.world())
+            .expect("host server has bound LocalAddr")
+            .0;
+        assert_ne!(bound_host_addr.port(), 0);
+
+        // Pausing in Host mode blocks local input ONLY while server & lockstep keep ticking.
+        app.world_mut()
+            .resource_mut::<NextState<PlayState>>()
+            .set_if_different(PlayState::Paused);
+        app.update();
+        let host_tick_before = app
+            .world()
+            .resource::<AuthoritativeSimWorld>()
+            .world()
+            .tick();
+        app.update();
+        app.update();
+        app.update();
+        assert!(
+            app.world()
+                .resource::<AuthoritativeSimWorld>()
+                .world()
+                .tick()
+                > host_tick_before,
+            "multiplayer simulation must keep ticking while PlayState::Paused"
+        );
+
+        // 4. Host -> MainMenu
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        app.update();
+        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_eq!(active_resource_names(&mut app), menu_active_resources);
+        let post_host_total_entities = app.world().entities().count_spawned();
+
+        // Verify UDP socket was unbound immediately (same port can be rebound right away)
+        // and re-hosting on the exact same port succeeds without AddrInUse.
+        let rebound = std::net::UdpSocket::bind(bound_host_addr);
+        assert!(
+            rebound.is_ok(),
+            "host UDP port {bound_host_addr} must be released immediately on MainMenu return"
+        );
+        drop(rebound);
+
+        // 4b. Second MainMenu -> Host -> MainMenu on the exact same port + verify zero slot growth.
+        *app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::host_profile(profile.clone(), bound_host_addr, "HostP1");
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        for _ in 0..20 {
+            app.update();
+            if app.world().resource::<NetSessionState>().has_snapshot {
+                break;
+            }
+        }
+        assert!(app.world().resource::<NetSessionState>().has_snapshot);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        app.update();
+        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_eq!(active_resource_names(&mut app), menu_active_resources);
+        assert_eq!(
+            app.world().entities().count_spawned(),
+            post_host_total_entities
+        );
+
+        // 5. MainMenu -> Solo -> MainMenu (second clean pass)
+        *app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::solo_profile(profile);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        app.update();
+
+        assert!(
+            app.world()
+                .resource::<LocalSimWorld>()
+                .world()
+                .buildings()
+                .is_empty(),
+            "fresh Solo run must not inherit buildings from prior session"
+        );
+        assert!(
+            app.world()
+                .get_resource::<AuthoritativeSimWorld>()
+                .is_none()
+        );
+        assert_eq!(count_with::<TilePos>(&mut app), 16 * 16);
+
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        app.update();
+        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_eq!(active_resource_names(&mut app), menu_active_resources);
+        assert_eq!(
+            app.world().entities().count_spawned(),
+            post_host_total_entities
+        );
+    }
+
+    #[test]
+    fn connecting_join_transitions_to_ingame_and_cleans_up_on_exit() {
+        let profile = test_profile();
+
+        // 1. Bring up a Host app on an OS-assigned localhost port.
+        let mut host_app = build_headless_client_app(profile.clone());
+        host_app.update();
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        *host_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::host_profile(profile.clone(), host_addr, "HostP1");
+        host_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        for _ in 0..20 {
+            host_app.update();
+            if host_app.world().resource::<NetSessionState>().has_snapshot {
+                break;
+            }
+        }
+        assert!(host_app.world().resource::<NetSessionState>().has_snapshot);
+        let bound_host_addr = host_app
+            .world_mut()
+            .query_filtered::<&LocalAddr, With<Server>>()
+            .single(host_app.world())
+            .expect("host server bound addr")
+            .0;
+
+        // 2. Join client starts in MainMenu -> Connecting -> auto-enters InGame on WorldSnapshot.
+        let mut join_app = build_headless_client_app(profile.clone());
+        join_app.update();
+        let join_cam = join_app
+            .world_mut()
+            .query_filtered::<Entity, With<MainCamera>>()
+            .single(join_app.world())
+            .expect("join MainCamera");
+        let join_baseline = non_resource_entities(&mut join_app);
+
+        *join_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::join(profile.clone(), bound_host_addr, "JoinP2", 777);
+        join_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::Connecting);
+        join_app.update();
+        assert_eq!(
+            join_app.world().resource::<State<AppState>>().get(),
+            &AppState::Connecting
+        );
+        assert_eq!(count_with::<Client>(&mut join_app), 1);
+
+        for _ in 0..40 {
+            host_app.update();
+            join_app.update();
+            if join_app.world().resource::<State<AppState>>().get() == &AppState::InGame {
+                break;
+            }
+        }
+        assert_eq!(
+            join_app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        assert!(join_app.world().resource::<NetSessionState>().has_snapshot);
+        assert_eq!(
+            join_app
+                .world()
+                .resource::<NetSessionState>()
+                .local_player_id,
+            Some(PlayerId(2))
+        );
+        assert_eq!(count_with::<Client>(&mut join_app), 1);
+        assert_eq!(count_with::<TerrainLayer>(&mut join_app), 1);
+        assert_eq!(count_with::<TopBarRoot>(&mut join_app), 1);
+        assert_eq!(count_with::<TilePos>(&mut join_app), 16 * 16);
+
+        // 3. Exiting Join InGame -> MainMenu cleanly disconnects & despawns everything.
+        join_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        join_app.update();
+        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline);
+
+        // 4. Canceling from Connecting -> MainMenu also tears down RemoteUdpClient cleanly.
+        *join_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::join(profile, bound_host_addr, "JoinP2", 778);
+        join_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::Connecting);
+        join_app.update();
+        assert_eq!(count_with::<Client>(&mut join_app), 1);
+
+        join_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::MainMenu);
+        join_app.update();
+        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline);
+    }
 }

@@ -192,7 +192,24 @@ pub fn spawn_netcode_udp_server(commands: &mut Commands, bind_addr: SocketAddr) 
     server_entity
 }
 
+/// Reset transient peer registry, command inbox, and cursor timer for a fresh Host session.
+pub fn reset_authoritative_server_resources(commands: &mut Commands) {
+    commands.insert_resource(ConnectedPeerRegistry::default());
+    commands.insert_resource(ServerCommandInbox::default());
+    commands.insert_resource(CursorBroadcastTimer::default());
+}
+
+/// Remove [`AuthoritativeSimWorld`] (putting [`AuthoritativeServerPlugin`] into dormant mode)
+/// and reset all server session resources cleanly.
+pub fn teardown_authoritative_server(commands: &mut Commands) {
+    commands.remove_resource::<AuthoritativeSimWorld>();
+    reset_authoritative_server_resources(commands);
+}
+
 /// Authoritative simulation and command-replication plugin for Lightyear 0.31 servers.
+///
+/// Systems remain dormant whenever [`AuthoritativeSimWorld`] is absent so `client_bevy` can
+/// register this plugin unconditionally at `App` build time and spin up Host mode on demand.
 pub struct AuthoritativeServerPlugin;
 
 impl Plugin for AuthoritativeServerPlugin {
@@ -218,10 +235,18 @@ impl Plugin for AuthoritativeServerPlugin {
                     broadcast_roster_if_dirty,
                 )
                     .chain()
-                    .after(MessageSystems::Receive),
+                    .after(MessageSystems::Receive)
+                    .run_if(resource_exists::<AuthoritativeSimWorld>),
             )
-            .add_systems(FixedUpdate, (step_authoritative_sim, evict_rejected_peers))
-            .add_systems(Update, broadcast_cursors_throttled);
+            .add_systems(
+                FixedUpdate,
+                (step_authoritative_sim, evict_rejected_peers)
+                    .run_if(resource_exists::<AuthoritativeSimWorld>),
+            )
+            .add_systems(
+                Update,
+                broadcast_cursors_throttled.run_if(resource_exists::<AuthoritativeSimWorld>),
+            );
     }
 }
 

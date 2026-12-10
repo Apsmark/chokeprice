@@ -7,6 +7,7 @@ use bevy::prelude::*;
 use sim_core::{CommandError, PlayerCommand, PlayerId, SimWorld, TICKS_PER_SECOND, Tick};
 
 use crate::net::SessionMode;
+use crate::state::{AppState, PlayState};
 
 /// Relative path under `assets/` for the prototype planet profile.
 pub const PLANET_PROFILE_ASSET_PATH: &str = "planets/mars_prototype.ron";
@@ -90,6 +91,15 @@ impl PendingCommands {
     pub(crate) fn pop_front(&mut self) -> Option<QueuedCommand> {
         self.queue.pop_front()
     }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
 }
 
 /// Ephemeral error toast state displayed beneath the top-bar HUD.
@@ -121,9 +131,22 @@ impl Plugin for SimPlugin {
 
         app.init_resource::<PendingCommands>()
             .init_resource::<HudToast>()
-            .add_systems(FixedUpdate, run_solo_sim_tick.run_if(is_solo_mode))
-            .add_systems(Update, tick_toast_timer);
+            .add_systems(
+                FixedUpdate,
+                run_solo_sim_tick.run_if(
+                    is_solo_mode
+                        .and_then(in_state(AppState::InGame))
+                        .and_then(in_state(PlayState::Running)),
+                ),
+            )
+            .add_systems(Update, tick_toast_timer)
+            .add_systems(OnExit(AppState::InGame), cleanup_sim_on_exit);
     }
+}
+
+fn cleanup_sim_on_exit(mut pending: ResMut<PendingCommands>, mut toast: ResMut<HudToast>) {
+    pending.clear();
+    *toast = HudToast::default();
 }
 
 fn is_solo_mode(session: Option<Res<crate::net::NetSessionState>>) -> bool {

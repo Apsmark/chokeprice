@@ -6,21 +6,26 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use bevy::prelude::*;
 use lightyear::prelude::client::*;
+use lightyear::prelude::server::{ClientOf, Stop};
 use lightyear::prelude::*;
 use net_protocol::{
     AcceptedCommand, AcceptedCommandBatch, CURSOR_SEND_INTERVAL, ChecksumReport,
     ClientCommandRequest, ClientCursorUpdate, ClientHello, CommandRejected,
-    CursorUnreliableChannel, DEV_PRIVATE_KEY, JoinRejected, JsonlDesyncLogger, PROTOCOL_ID,
-    PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel, WorldSnapshot,
-    command_batch_hash,
+    CursorUnreliableChannel, DEV_PRIVATE_KEY, DesyncLogRole, JoinRejected, JsonlDesyncLogger,
+    PROTOCOL_ID, PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel,
+    WorldSnapshot, command_batch_hash,
 };
-use server_headless::{AuthoritativeServerPlugin, AuthoritativeSimWorld, spawn_netcode_udp_server};
-use sim_core::{CommandError, PlayerId, SimWorld, Tick, TilePos, vanilla_mod_set_hash};
+use server_headless::{
+    AuthoritativeSimWorld, reset_authoritative_server_resources, spawn_netcode_udp_server,
+    teardown_authoritative_server,
+};
+use sim_core::{CommandError, PlayerId, Tick, TilePos, vanilla_mod_set_hash};
 
 use crate::cli::LaunchMode;
 use crate::input::InputSystems;
 use crate::map::{HoveredTile, update_hovered_tile};
 use crate::sim::{HudToast, LocalSimWorld, PendingCommands};
+use crate::state::{ActiveSessionConfig, AppState, InGameEnterSet};
 
 /// Active networking session topology for `client_bevy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +45,7 @@ pub enum SessionMode {
 impl From<&LaunchMode> for SessionMode {
     fn from(mode: &LaunchMode) -> Self {
         match mode {
-            LaunchMode::Solo => Self::Solo,
+            LaunchMode::MainMenu | LaunchMode::Solo => Self::Solo,
             LaunchMode::Host { bind_addr, name } => Self::Host {
                 bind_addr: *bind_addr,
                 name: name.clone(),
@@ -92,6 +97,13 @@ pub struct NetSessionState {
     last_sent_cursor: Option<Option<TilePos>>,
     cursor_send_timer: Timer,
     hello_sent: bool,
+    saw_connecting: bool,
+}
+
+impl Default for NetSessionState {
+    fn default() -> Self {
+        Self::from_mode(SessionMode::Solo)
+    }
 }
 
 impl NetSessionState {
@@ -119,6 +131,7 @@ impl NetSessionState {
             last_sent_cursor: None,
             cursor_send_timer: Timer::new(CURSOR_SEND_INTERVAL, TimerMode::Repeating),
             hello_sent: false,
+            saw_connecting: false,
         }
     }
 
@@ -133,31 +146,25 @@ impl NetSessionState {
     }
 }
 
-/// Plugin configuring Lightyear 0.31 client/host-client systems and lockstep replay.
-pub struct ClientNetPlugin {
-    pub mode: SessionMode,
-    pub initial_world: Option<SimWorld>,
-}
+/// Plugin configuring dynamic Lightyear 0.31 client/host-client systems and lockstep replay.
+pub struct ClientNetPlugin;
 
 impl Plugin for ClientNetPlugin {
     fn build(&self, app: &mut App) {
-        let session_state = NetSessionState::from_mode(self.mode.clone());
-        app.insert_resource(session_state);
-
-        if matches!(self.mode, SessionMode::Solo) {
-            return;
-        }
-
-        if let SessionMode::Host { .. } = &self.mode {
-            let host_world = self
-                .initial_world
-                .clone()
-                .unwrap_or_else(|| app.world().resource::<LocalSimWorld>().world().clone());
-            app.insert_resource(AuthoritativeSimWorld::new(host_world))
-                .add_plugins(AuthoritativeServerPlugin);
-        }
-
-        app.add_systems(Startup, spawn_network_session)
+        app.init_resource::<NetSessionState>()
+            .add_systems(OnEnter(AppState::Connecting), start_joining_session)
+            .add_systems(
+                OnEnter(AppState::InGame),
+                prepare_ingame_session.in_set(InGameEnterSet::PrepareSession),
+            )
+            .add_systems(OnExit(AppState::InGame), teardown_network_session)
+            .add_systems(
+                OnTransition {
+                    exited: AppState::Connecting,
+                    entered: AppState::MainMenu,
+                },
+                teardown_network_session,
+            )
             .add_systems(
                 PreUpdate,
                 (
@@ -171,23 +178,123 @@ impl Plugin for ClientNetPlugin {
                     recv_peer_cursors,
                 )
                     .chain()
-                    .after(MessageSystems::Receive),
+                    .after(MessageSystems::Receive)
+                    .run_if(
+                        (in_state(AppState::Connecting).or_else(in_state(AppState::InGame)))
+                            .and_then(is_networked_session),
+                    ),
             )
             .add_systems(
                 Update,
                 (
-                    send_client_hello,
-                    flush_outbound_commands.after(InputSystems),
-                    send_local_cursor_throttled.after(update_hovered_tile),
+                    send_client_hello.run_if(
+                        (in_state(AppState::Connecting).or_else(in_state(AppState::InGame)))
+                            .and_then(is_networked_session),
+                    ),
+                    flush_outbound_commands
+                        .after(InputSystems)
+                        .run_if(in_state(AppState::InGame).and_then(is_networked_session)),
+                    send_local_cursor_throttled
+                        .after(update_hovered_tile)
+                        .run_if(in_state(AppState::InGame).and_then(is_networked_session)),
                 ),
             );
     }
 }
 
-fn spawn_network_session(mut commands: Commands, session: Res<NetSessionState>) {
-    match &session.mode {
-        SessionMode::Solo => {}
-        SessionMode::Host { bind_addr, .. } => {
+fn is_networked_session(session: Res<NetSessionState>) -> bool {
+    session.is_networked()
+}
+
+fn start_joining_session(
+    mut commands: Commands,
+    config: Res<ActiveSessionConfig>,
+    mut session: ResMut<NetSessionState>,
+    mut logger: ResMut<JsonlDesyncLogger>,
+    mut toast: ResMut<HudToast>,
+    mut next_app_state: ResMut<NextState<AppState>>,
+) {
+    let SessionMode::Join {
+        server_addr,
+        name,
+        client_id,
+    } = &config.mode
+    else {
+        warn!("Entered AppState::Connecting without SessionMode::Join; returning to MainMenu");
+        next_app_state.set_if_different(AppState::MainMenu);
+        return;
+    };
+
+    *session = NetSessionState::from_mode(config.mode.clone());
+    logger.set_role(DesyncLogRole::Client);
+    logger.set_peer_id(name.clone());
+
+    let auth = Authentication::Manual {
+        server_addr: *server_addr,
+        client_id: *client_id,
+        private_key: DEV_PRIVATE_KEY,
+        protocol_id: PROTOCOL_ID,
+    };
+    let netcode_config = lightyear::prelude::client::NetcodeConfig {
+        client_timeout_secs: 5,
+        ..Default::default()
+    };
+    let netcode_client = match NetcodeClient::new(auth, netcode_config) {
+        Ok(client) => client,
+        Err(err) => {
+            error!("Failed to initialize NetcodeClient: {err}");
+            toast.show(format!("Failed to initialize client: {err}"));
+            next_app_state.set_if_different(AppState::MainMenu);
+            return;
+        }
+    };
+
+    let local_bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let client_entity = commands
+        .spawn((
+            Name::new("RemoteUdpClient"),
+            Client,
+            LocalAddr(local_bind),
+            PeerAddr(*server_addr),
+            Link::default(),
+            netcode_client,
+            UdpIo::default(),
+        ))
+        .id();
+    commands.trigger(Connect {
+        entity: client_entity,
+    });
+    info!(
+        "Connecting UDP client_id={} to host {}",
+        client_id, server_addr
+    );
+}
+
+fn prepare_ingame_session(
+    mut commands: Commands,
+    config: Res<ActiveSessionConfig>,
+    mut sim: ResMut<LocalSimWorld>,
+    mut session: ResMut<NetSessionState>,
+    mut logger: ResMut<JsonlDesyncLogger>,
+) {
+    match &config.mode {
+        SessionMode::Solo => {
+            let world = config.world_source.build_world();
+            sim.replace_from_snapshot(world);
+            *session = NetSessionState::from_mode(SessionMode::Solo);
+            logger.set_role(DesyncLogRole::Host);
+            logger.set_peer_id("solo");
+        }
+        SessionMode::Host { bind_addr, name } => {
+            let world = config.world_source.build_world();
+            sim.replace_from_snapshot(world.clone());
+            *session = NetSessionState::from_mode(config.mode.clone());
+            logger.set_role(DesyncLogRole::Host);
+            logger.set_peer_id(name.clone());
+
+            reset_authoritative_server_resources(&mut commands);
+            commands.insert_resource(AuthoritativeSimWorld::new(world));
+
             let server_entity = spawn_netcode_udp_server(&mut commands, *bind_addr);
             // `Linked` ensures `TransportPlugin::buffer_send` routes `ServerMultiMessageSender`
             // payloads into `HostClient::buffer` without any UDP socket hop.
@@ -206,59 +313,72 @@ fn spawn_network_session(mut commands: Commands, session: Res<NetSessionState>) 
             });
             info!("Started host-client session listening on {}", bind_addr);
         }
-        SessionMode::Join {
-            server_addr,
-            client_id,
-            ..
-        } => {
-            let auth = Authentication::Manual {
-                server_addr: *server_addr,
-                client_id: *client_id,
-                private_key: DEV_PRIVATE_KEY,
-                protocol_id: PROTOCOL_ID,
-            };
-            let netcode_config = lightyear::prelude::client::NetcodeConfig {
-                client_timeout_secs: 5,
-                ..Default::default()
-            };
-            let netcode_client = match NetcodeClient::new(auth, netcode_config) {
-                Ok(client) => client,
-                Err(err) => {
-                    error!("Failed to initialize NetcodeClient: {err}");
-                    return;
-                }
-            };
-            let local_bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-            let client_entity = commands
-                .spawn((
-                    Name::new("RemoteUdpClient"),
-                    Client,
-                    LocalAddr(local_bind),
-                    PeerAddr(*server_addr),
-                    Link::default(),
-                    netcode_client,
-                    UdpIo::default(),
-                ))
-                .id();
-            commands.trigger(Connect {
-                entity: client_entity,
-            });
-            info!(
-                "Connecting UDP client_id={} to host {}",
-                client_id, server_addr
-            );
+        SessionMode::Join { .. } => {
+            // `RemoteUdpClient`, `LocalSimWorld`, and `NetSessionState` were already
+            // initialized and snapshot-hydrated while in `AppState::Connecting`.
         }
     }
 }
 
+type NonClientPeerFilter = (With<ClientOf>, Without<Client>);
+
+fn teardown_network_session(
+    mut commands: Commands,
+    clients_q: Query<Entity, With<Client>>,
+    client_ofs_q: Query<Entity, NonClientPeerFilter>,
+    servers_q: Query<Entity, With<Server>>,
+    mut session: ResMut<NetSessionState>,
+) {
+    for entity in &clients_q {
+        commands.trigger(Disconnect { entity });
+        commands.entity(entity).try_despawn();
+    }
+
+    for entity in &servers_q {
+        commands.trigger(Stop { entity });
+    }
+    for entity in &client_ofs_q {
+        commands
+            .entity(entity)
+            .insert(Disconnected::default())
+            .try_despawn();
+    }
+    for entity in &servers_q {
+        commands.trigger(Unlink {
+            entity,
+            reason: UnlinkReason::ServerStopped,
+        });
+        commands.entity(entity).try_despawn();
+    }
+
+    teardown_authoritative_server(&mut commands);
+
+    let preserved_rejection = session.last_join_rejection.take();
+    *session = NetSessionState::from_mode(SessionMode::Solo);
+    session.last_join_rejection = preserved_rejection;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_connection_state(
+    connecting_q: Query<(), (With<Client>, With<Connecting>)>,
     disconnected_q: Query<&Disconnected, With<Client>>,
     connected_q: Query<(), (With<Client>, With<Connected>)>,
+    app_state: Res<State<AppState>>,
+    mut next_app_state: ResMut<NextState<AppState>>,
     mut session: ResMut<NetSessionState>,
     mut toast: ResMut<HudToast>,
 ) {
-    if connected_q.is_empty() && !disconnected_q.is_empty() && session.hello_sent {
+    if !connecting_q.is_empty() || !connected_q.is_empty() {
+        session.saw_connecting = true;
+    }
+
+    if connected_q.is_empty()
+        && connecting_q.is_empty()
+        && !disconnected_q.is_empty()
+        && (session.hello_sent || session.saw_connecting)
+    {
         session.hello_sent = false;
+        session.saw_connecting = false;
         session.has_snapshot = false;
         session.local_player_id = None;
         session.peers.clear();
@@ -272,6 +392,9 @@ fn handle_connection_state(
         } else if let Some(disc) = disconnected_q.iter().next() {
             toast.show(format!("Disconnected: {}", disc.reason));
         }
+        if *app_state.get() == AppState::Connecting {
+            next_app_state.set_if_different(AppState::MainMenu);
+        }
     }
 }
 
@@ -281,6 +404,8 @@ type JoinRejectedReceiverItem<'w> = (Entity, &'w mut MessageReceiver<JoinRejecte
 fn recv_join_rejected(
     mut commands: Commands,
     mut receivers_q: Query<JoinRejectedReceiverItem<'_>, ConnectedClientFilter>,
+    app_state: Res<State<AppState>>,
+    mut next_app_state: ResMut<NextState<AppState>>,
     mut session: ResMut<NetSessionState>,
     mut toast: ResMut<HudToast>,
 ) {
@@ -290,6 +415,9 @@ fn recv_join_rejected(
             session.last_join_rejection = Some(rejected.reason.clone());
             toast.show(format!("Join rejected: {}", rejected.reason));
             commands.trigger(Disconnect { entity });
+            if *app_state.get() == AppState::Connecting {
+                next_app_state.set_if_different(AppState::MainMenu);
+            }
         }
     }
 }
@@ -377,6 +505,7 @@ fn recv_world_snapshots(
     mut session: ResMut<NetSessionState>,
     mut logger: ResMut<JsonlDesyncLogger>,
     mut toast: ResMut<HudToast>,
+    mut next_app_state: ResMut<NextState<AppState>>,
 ) {
     for mut receiver in &mut receivers_q {
         for snapshot in receiver.receive() {
@@ -398,6 +527,7 @@ fn recv_world_snapshots(
                         logger.set_peer_id(format!("P{}", snapshot.assigned_player_id.0));
                     }
                     replay_ready_batches(&mut sim, &mut session, &logger, &mut toast);
+                    next_app_state.set_if_different(AppState::InGame);
                 }
                 Err(err) => {
                     error!("Failed to restore WorldSnapshot: {err}");

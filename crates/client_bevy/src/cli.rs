@@ -11,6 +11,7 @@ use net_protocol::{DEFAULT_PORT, DesyncLogRole};
 /// Parsed client startup configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchMode {
+    MainMenu,
     Solo,
     Host {
         bind_addr: SocketAddr,
@@ -34,13 +35,16 @@ pub struct ClientCli {
 impl ClientCli {
     pub fn log_role(&self) -> DesyncLogRole {
         match self.mode {
-            LaunchMode::Solo | LaunchMode::Host { .. } => DesyncLogRole::Host,
+            LaunchMode::MainMenu | LaunchMode::Solo | LaunchMode::Host { .. } => {
+                DesyncLogRole::Host
+            }
             LaunchMode::Join { .. } => DesyncLogRole::Client,
         }
     }
 
     pub fn window_title(&self) -> String {
         match &self.mode {
+            LaunchMode::MainMenu => "Chokeprice".to_owned(),
             LaunchMode::Solo => "Chokeprice — Mars Prototype [SOLO]".to_owned(),
             LaunchMode::Host { bind_addr, name } => {
                 format!("Chokeprice — {name} [HOST :{}]", bind_addr.port())
@@ -161,7 +165,8 @@ where
     }
 
     let mode = match raw_mode {
-        RawMode::Unset | RawMode::Solo => LaunchMode::Solo,
+        RawMode::Unset => LaunchMode::MainMenu,
+        RawMode::Solo => LaunchMode::Solo,
         RawMode::Host => LaunchMode::Host {
             bind_addr: SocketAddr::new(bind_ip, port),
             name: name.unwrap_or_else(|| "P1".to_owned()),
@@ -216,6 +221,12 @@ mod tests {
 
     #[test]
     fn parses_solo_host_and_join_modes() {
+        let default_launch = match parse_args_from(Vec::<String>::new()).expect("default parses") {
+            ParseCliOutcome::Run(cli) => cli,
+            ParseCliOutcome::Help => panic!("unexpected help"),
+        };
+        assert_eq!(default_launch.mode, LaunchMode::MainMenu);
+
         let solo = match parse_args_from(["--solo"]).expect("solo parses") {
             ParseCliOutcome::Run(cli) => cli,
             ParseCliOutcome::Help => panic!("unexpected help"),

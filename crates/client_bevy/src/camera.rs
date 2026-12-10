@@ -7,6 +7,7 @@ use bevy_ecs_tilemap::prelude::TilePos;
 
 use crate::map::{map_size_from_world, tile_center_world};
 use crate::sim::LocalSimWorld;
+use crate::state::{AppState, InGameEnterSet, PlayState};
 
 /// Startup orthographic zoom scale (`1.0` maps 64x32 tiles 1:1 to screen pixels).
 pub const DEFAULT_ZOOM_SCALE: f32 = 1.0;
@@ -53,17 +54,29 @@ impl Plugin for CameraControlsPlugin {
         app.register_type::<MainCamera>()
             .register_type::<CameraController>()
             .add_systems(Startup, spawn_camera)
-            .add_systems(Update, camera_controls);
+            .add_systems(
+                OnEnter(AppState::InGame),
+                recenter_camera_on_enter.in_set(InGameEnterSet::SpawnView),
+            )
+            .add_systems(
+                Update,
+                camera_controls
+                    .run_if(in_state(AppState::InGame).and_then(in_state(PlayState::Running))),
+            );
     }
 }
 
-fn spawn_camera(mut commands: Commands, sim: Res<LocalSimWorld>) {
-    let size = map_size_from_world(&sim);
+fn centered_camera_pos(sim: &LocalSimWorld) -> Vec2 {
+    let size = map_size_from_world(sim);
     let start_tile = TilePos {
         x: size.x / 2,
         y: size.y / 2,
     };
-    let start_pos = tile_center_world(start_tile, size);
+    tile_center_world(start_tile, size)
+}
+
+fn spawn_camera(mut commands: Commands, sim: Res<LocalSimWorld>) {
+    let start_pos = centered_camera_pos(&sim);
 
     commands.spawn((
         Name::new("MainCamera"),
@@ -72,6 +85,22 @@ fn spawn_camera(mut commands: Commands, sim: Res<LocalSimWorld>) {
         Transform::from_xyz(start_pos.x, start_pos.y, 0.0),
         CameraController::new(start_pos, DEFAULT_ZOOM_SCALE),
     ));
+}
+
+fn recenter_camera_on_enter(
+    sim: Res<LocalSimWorld>,
+    mut camera_q: Query<(&mut Transform, &mut Projection, &mut CameraController), With<MainCamera>>,
+) {
+    let Ok((mut transform, mut projection, mut controller)) = camera_q.single_mut() else {
+        return;
+    };
+    let start_pos = centered_camera_pos(&sim);
+    transform.translation.x = start_pos.x;
+    transform.translation.y = start_pos.y;
+    if let Projection::Orthographic(ortho) = &mut *projection {
+        ortho.scale = DEFAULT_ZOOM_SCALE;
+    }
+    *controller = CameraController::new(start_pos, DEFAULT_ZOOM_SCALE);
 }
 
 pub fn camera_controls(
