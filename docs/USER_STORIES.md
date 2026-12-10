@@ -25,7 +25,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles, ASCII isometric atlas pipeline, mod manifests | `HU-FND-010` – `HU-FND-030` | `Implemented & Verified` |
 | **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, rulesets, `.cpsave` | `HU-SIM-010` – `HU-SIM-080` | `Implemented & Verified` |
-| **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, client state machine | `HU-VIS-010` – `HU-VIS-070` | `Implemented & Verified` |
+| **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, state machine, RON menus & pause UI | `HU-VIS-010` – `HU-VIS-130` | `Implemented & Verified` |
 | **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle | `HU-NET-010` – `HU-NET-070` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
@@ -276,6 +276,75 @@
     **Then** all tilemap layers/tiles, `PeerCursorLabel`s, and HUD nodes are despawned, `TerrainLayerEpoch`, `BuildingLayerMirror`, `OverlayLayerMirror`, `PeerLabelEntities`, `HoveredTile`, `PendingCommands`, `HudToast`, `ConduitDragState`, and `SelectedTool` are reset, and `MainCamera` persists cleanly.
 * **Traceability:** `crates/client_bevy/src/camera.rs`, `map.rs`, `hud.rs`, `input.rs`, `sim.rs`, test `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`, `brp-visual-smoke`.
 
+#### `HU-VIS-080` — Declarative RON UI Theme & Menu Layout with Compiled Fallbacks
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy`, `assets/` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** developer or designer, **I want** UI palette, typography, sizing, and Home/Pause menu item lists loaded and validated from `assets/ui/theme.ron` and `assets/ui/menus.ron` with safe compiled fallback defaults, **so that** menus stay data-driven and match the HUD aesthetic without startup panics if RON files are missing or edited improperly.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** valid or partial `assets/ui/theme.ron` and `assets/ui/menus.ron` files,  
+    **When** `MenuUiPlugin` initializes `UiTheme` and `MenuLayout`,  
+    **Then** `UiTheme::from_ron_str` and `MenuLayout::from_ron_str` validate color channel bounds (`0.0..=1.0`), positive dimensions/font sizes, and non-empty unique menu items while applying `#[serde(default)]` for omitted fields.
+  * **Given** missing, unreadable, malformed, or invalid `.ron` files,  
+    **When** `UiTheme::load_or_default` or `MenuLayout::load_or_default` runs,  
+    **Then** it logs a warning and returns `UiTheme::default()` / `MenuLayout::default()` cleanly.
+* **Traceability:** `assets/ui/theme.ron`, `assets/ui/menus.ron`, `crates/client_bevy/src/ui/mod.rs` (`UiTheme`, `MenuLayout`, `MenuUiPlugin`), tests `ui::tests::{theme_ron_parses_valid_palette_and_partial_overrides, theme_fallback_returns_compiled_defaults_on_malformed_invalid_or_missing_ron, menu_layout_ron_parses_declaratively_and_defaults_enabled_true, menu_layout_fallback_returns_compiled_defaults_on_malformed_empty_or_missing_ron}`.
+
+#### `HU-VIS-090` — Reusable Pure-ECS Widget Kit & Keyboard Focus Routing
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** UI developer, **I want** reusable pure-data widget components (`MenuButton`, `TextField`, `ToggleControl`, `StepperControl`) driven by Bevy `0.20` flat picking observers (`On<PointerClick>` / `PointerOver` / `PointerOut`) and `MessageReader<KeyboardInput>`, **so that** menus share consistent Martian slate/amber interactions without OOP hierarchies or legacy `Interaction` polling.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuButton`, `ToggleControl`, or `StepperDeltaButton` entities spawned via `widgets.rs` builders,  
+    **When** hovered or primary-clicked,  
+    **Then** global picking observers update hover styling, stop event propagation, clear `FocusedField`, and emit typed `MenuAction` messages (ignoring disabled buttons).
+  * **Given** a focused `TextField` with `InputFilter` (`AnyPrintable`, `DigitsOnly`, `AsciiIdent`, `HostPort`) and `max_len`,  
+    **When** `KeyboardInput` events arrive,  
+    **Then** disallowed characters/control codes are rejected, `Backspace` pops safely, and `Esc` clears focus while setting `UiEscIntercepted` for that frame so outer `Esc` navigation does not fire simultaneously.
+* **Traceability:** `crates/client_bevy/src/ui/widgets.rs` (`MenuButton`, `TextField`, `InputFilter`, `FocusedField`, `UiEscIntercepted`, `ToggleControl`, `StepperControl`), tests `ui::widgets::tests::*`.
+
+#### `HU-VIS-100` — Data-Driven Main Menu Home Screen & Save-Aware Navigation
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player launching `client_bevy`, **I want** a clean Martian-themed Home screen built from `menus.ron` where `Continue` automatically disables when no valid `.cpsave` files exist and launches the newest valid save when present, **so that** menu flow is clear, responsive, and leak-free.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::Home` entered inside `AppState::MainMenu`,  
+    **When** `spawn_home_menu` scans `SavesRootDir` via `sim_core::peek_header`,  
+    **Then** `MainMenuRoot` renders `menus.ron::main_items`, disabling or hiding `Continue` when no valid `.cpsave` exists (`NO SAVES` badge) and loading the newest valid `.cpsave` into `SessionWorldSource::PreloadedWorld` (`AppState::InGame`) when clicked.
+  * **Given** sub-screens (`NewGame`, `About`, or navigable `LoadGame`/`Multiplayer`/`Mods`/`Settings` panels),  
+    **When** clicking `Back` or pressing `Esc`,  
+    **Then** `MenuScreen` returns cleanly to `Home` and `DespawnOnExit` tears down the exited screen tree with zero leaked entities.
+* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`MainMenuRoot`, `PlaceholderScreenRoot`, `find_latest_valid_save`, `spawn_home_menu`), test `ui::main_menu::tests::home_continue_disables_without_saves_and_loads_latest_save_when_present`, `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`.
+
+#### `HU-VIS-110` — New Game Planet Selector, Editable Seed & Solo Launch
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player starting a new expedition, **I want** to browse validated planet profiles from `assets/planets/*.ron` (and mod planet directories), inspect planetary stats, edit or randomize the numeric seed, and launch a Solo run, **so that** every expedition starts with chosen terrain parameters.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::NewGame` entered,  
+    **When** `discover_planets_with_mod_dirs` scans `assets/planets/*.ron` and optional mod planet paths,  
+    **Then** `NewGameMenuRoot` lists valid planets, displays dimensions, iron/silicon densities, solar efficiency, and starting credits (`format_milli`), and populates the `DigitsOnly` seed `TextField`.
+  * **Given** a selected planet and valid numeric seed (or **Randomize** button click),  
+    **When** **Start Game** (`MenuAction::StartSoloGame`) is triggered,  
+    **Then** `ActiveSessionConfig` updates to `SessionMode::Solo` with the chosen profile and seed and transitions to `AppState::InGame`, whereas invalid `u64` overflow seeds surface inline `SeedValidationText` without panicking.
+* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`NewGameMenuRoot`, `NewGameState`, `discover_planets_with_mod_dirs`), test `ui::main_menu::tests::new_game_discovers_planets_randomizes_seed_and_starts_solo_session`.
+
+#### `HU-VIS-120` — About Screen (Version, Controls & Three-Layer Licensing Notice)
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Should Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player or contributor, **I want** an About screen showing the build version, full keyboard/mouse controls, and the repository's three-layer licensing and trademark notice, **so that** controls and legal attributions are transparent inside the client.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::About` entered,  
+    **When** `spawn_about_menu` runs,  
+    **Then** `AboutMenuRoot` renders `env!("CARGO_PKG_VERSION")`, aligned controls (`WASD`/Arrows/MMB pan, Scroll zoom, `1`–`4` tools, `LMB`/`RMB`, `Esc` pause), and explicit notices for `MPL-2.0` (`LICENSE`), All Rights Reserved `assets/` (`assets/LICENSE-ASSETS`), and reserved `Apsmark`/`Chokeprice` marks (`TRADEMARKS.md`).
+* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`AboutMenuRoot`, `spawn_about_menu`), `brp-visual-smoke` inspection (`/tmp/chokeprice-about.png`).
+
+#### `HU-VIS-130` — In-Game `Esc` Pause Overlay, Session Return & Clean Desktop Exit
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player in a Solo or Co-op session, **I want** `Esc` to toggle a translucent pause overlay from `menus.ron` (respecting focused inputs and sub-panels first) with Resume, Return to Menu, and clean socket-closing Exit to Desktop actions, **so that** pausing, leaving matches, and quitting never leave leaked entities or lingering sockets.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `AppState::InGame` active,  
+    **When** `Esc` is pressed without an active `FocusedField` (`UiEscIntercepted == false`) or `PauseSubPanel`,  
+    **Then** `PlayState` toggles between `Running` and `Paused` via `NextState::set_if_different`, spawning `PauseMenuRoot` (`GlobalZIndex(20)`) on `OnEnter(PlayState::Paused)` and despawning cleanly on `OnExit(PlayState::Paused)`.
+  * **Given** **Return to Menu** or **Exit to Desktop** selected on the Pause (or Home) menu,  
+    **When** `dispatch_menu_actions` handles the action,  
+    **Then** `ReturnToMainMenu` transitions cleanly to `AppState::MainMenu` (triggering full tilemap/HUD/network teardown), and `ExitToDesktop` invokes `shutdown_active_network_session` before emitting `AppExit::Success`.
+* **Traceability:** `crates/client_bevy/src/ui/pause_menu.rs` (`PauseMenuRoot`, `PauseSubPanel`, `handle_pause_escape`, `spawn_pause_menu`), `crates/client_bevy/src/net.rs` (`shutdown_active_network_session`), tests `ui::pause_menu::tests::{escape_priority_defocuses_field_before_toggling_play_state_paused_and_resumed, pause_return_to_menu_and_exit_to_desktop_clean_up_session_and_emit_app_exit}`.
+
 ---
 
 ### Epic `EP-NET`: Authoritative Multiplayer Lockstep & Desync Diagnostics
@@ -424,6 +493,12 @@
 | **`HU-VIS-050`** | Multi-Mode Client CLI Launcher | `client_bevy/src/cli.rs`, `client_bevy/src/main.rs` | `cli::tests::parses_solo_host_and_join_modes` |
 | **`HU-VIS-060`** | Hierarchical Client State Machine | `client_bevy/src/state.rs` (`AppState`, `MenuScreen`, `PlayState`) | `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources` |
 | **`HU-VIS-070`** | Scoped `InGame` View & Pause Lifecycle | `client_bevy/src/{camera,map,hud,input,sim}.rs` | `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources` |
+| **`HU-VIS-080`** | Declarative RON Theme & Menu Layout | `assets/ui/{theme,menus}.ron`, `client_bevy/src/ui/mod.rs` | `ui::tests::{theme_*, menu_layout_*}` |
+| **`HU-VIS-090`** | Pure-ECS UI Widgets & Keyboard Focus | `client_bevy/src/ui/widgets.rs` (`MenuButton`, `TextField`, etc.) | `ui::widgets::tests::*` |
+| **`HU-VIS-100`** | Main Menu Home & Save-Aware Nav | `client_bevy/src/ui/main_menu.rs` (`MainMenuRoot`, `find_latest_valid_save`) | `ui::main_menu::tests::home_continue_*`, `brp-visual-smoke` |
+| **`HU-VIS-110`** | New Game Planet Selector & Seed | `client_bevy/src/ui/main_menu.rs` (`NewGameMenuRoot`, `NewGameState`) | `ui::main_menu::tests::new_game_discovers_planets_*` |
+| **`HU-VIS-120`** | About Screen, Controls & Licensing | `client_bevy/src/ui/main_menu.rs` (`AboutMenuRoot`) | `main_menu::spawn_about_menu`, `brp-visual-smoke` |
+| **`HU-VIS-130`** | `Esc` Pause Overlay & Clean Exit | `client_bevy/src/ui/pause_menu.rs`, `net.rs::shutdown_active_network_session` | `ui::pause_menu::tests::*`, `brp-visual-smoke` |
 | **`HU-NET-010`** | Dual-Channel Lightyear Wire Protocol | `net_protocol/src/lib.rs`, `channels.rs`, `messages.rs` | `net_protocol::tests::protocol_plugin_registers_messages_and_channels` |
 | **`HU-NET-020`** | Authoritative Server & Race Tie-Break | `server_headless/src/lib.rs`, `src/main.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-030`** | Initial & Late-Join Snapshot Sync | `server_headless/src/lib.rs`, `client_bevy/src/net.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |

@@ -10,6 +10,7 @@ mod map;
 mod net;
 mod sim;
 mod state;
+mod ui;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ use crate::map::IsometricMapPlugin;
 use crate::net::ClientNetPlugin;
 use crate::sim::{LocalSimWorld, PLANET_PROFILE_ASSET_PATH, SimPlugin};
 use crate::state::{ActiveSessionConfig, AppState, StatePlugin};
+use crate::ui::{AssetsRootDir, MenuUiPlugin, SavesRootDir};
 
 /// Deep Martian dusk backdrop behind the isometric diamond.
 const CLEAR_COLOR: Color = Color::srgb(0.08, 0.05, 0.05);
@@ -109,6 +111,7 @@ pub(crate) fn configure_client_gameplay_app(
             CameraControlsPlugin,
             IsometricMapPlugin,
             HudPlugin,
+            MenuUiPlugin,
         ));
 }
 
@@ -198,6 +201,8 @@ fn main() -> ExitCode {
     let default_plugins = default_plugins.set(lightyear::prelude::lightyear_debug_log_plugin());
 
     app.insert_resource(ClearColor(CLEAR_COLOR))
+        .insert_resource(AssetsRootDir(assets_dir))
+        .insert_resource(SavesRootDir::default())
         .add_plugins((default_plugins, TilemapPlugin));
 
     configure_client_gameplay_app(&mut app, initial_state, session_config, logger);
@@ -236,6 +241,10 @@ mod tests {
     use crate::net::{NetSessionState, SessionMode};
     use crate::sim::{HudToast, PendingCommands};
     use crate::state::{MenuScreen, PlayState};
+    use crate::ui::main_menu::{
+        AboutMenuRoot, MainMenuRoot, NewGameMenuRoot, PlaceholderScreenRoot,
+    };
+    use crate::ui::pause_menu::PauseMenuRoot;
 
     fn test_profile() -> PlanetProfile {
         PlanetProfile {
@@ -253,7 +262,8 @@ mod tests {
 
     fn build_headless_client_app(profile: PlanetProfile) -> App {
         let mut app = App::new();
-        let assets_file_path = resolve_assets_dir().to_string_lossy().into_owned();
+        let assets_dir = resolve_assets_dir();
+        let assets_file_path = assets_dir.to_string_lossy().into_owned();
         app.add_plugins((
             MinimalPlugins,
             StatesPlugin,
@@ -264,6 +274,10 @@ mod tests {
             bevy::input::InputPlugin,
         ))
         .init_asset::<Image>()
+        .insert_resource(AssetsRootDir(assets_dir))
+        .insert_resource(SavesRootDir(
+            std::env::temp_dir().join("chokeprice_headless_test_no_saves"),
+        ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             100,
         )));
@@ -281,6 +295,30 @@ mod tests {
             .world_mut()
             .query_filtered::<Entity, Without<IsResource>>();
         q.iter(app.world()).collect()
+    }
+
+    fn persistent_baseline_entities(app: &mut App) -> Vec<Entity> {
+        let mut q = app.world_mut().query_filtered::<
+            Entity,
+            (Without<IsResource>, Or<(With<MainCamera>, With<Observer>)>),
+        >();
+        let mut entities: Vec<Entity> = q.iter(app.world()).collect();
+        entities.sort();
+        entities
+    }
+
+    fn is_descendant_of(world: &World, mut entity: Entity, root: Entity) -> bool {
+        if entity == root {
+            return true;
+        }
+        while let Some(child_of) = world.get::<ChildOf>(entity) {
+            let parent = child_of.parent();
+            if parent == root {
+                return true;
+            }
+            entity = parent;
+        }
+        false
     }
 
     fn active_resource_names(app: &mut App) -> Vec<String> {
@@ -313,7 +351,8 @@ mod tests {
     fn assert_clean_main_menu(
         app: &mut App,
         expected_camera: Entity,
-        baseline_non_resource: &[Entity],
+        baseline_persistent: &[Entity],
+        expected_menu_entity_count: usize,
     ) {
         assert_eq!(
             app.world().resource::<State<AppState>>().get(),
@@ -326,9 +365,37 @@ mod tests {
         assert!(app.world().get_resource::<State<PlayState>>().is_none());
 
         // Persistent MainCamera + registered Bevy/Lightyear Observer entities match baseline identically.
+        let mut current_persistent = persistent_baseline_entities(app);
+        current_persistent.sort();
+        assert_eq!(current_persistent.as_slice(), baseline_persistent);
+        assert!(current_persistent.contains(&expected_camera));
+
+        // Exactly one MainMenuRoot exists, zero sub-screens or pause overlays, and every other
+        // non-resource entity belongs to MainMenuRoot's UI tree.
+        assert_eq!(count_with::<MainMenuRoot>(app), 1);
+        assert_eq!(count_with::<NewGameMenuRoot>(app), 0);
+        assert_eq!(count_with::<AboutMenuRoot>(app), 0);
+        assert_eq!(count_with::<PlaceholderScreenRoot>(app), 0);
+        assert_eq!(count_with::<PauseMenuRoot>(app), 0);
+
+        let menu_root = app
+            .world_mut()
+            .query_filtered::<Entity, With<MainMenuRoot>>()
+            .single(app.world())
+            .expect("single MainMenuRoot");
         let current_non_resource = non_resource_entities(app);
-        assert_eq!(current_non_resource.as_slice(), baseline_non_resource);
-        assert!(current_non_resource.contains(&expected_camera));
+        let mut menu_tree_count = 0usize;
+        for entity in current_non_resource {
+            if baseline_persistent.contains(&entity) {
+                continue;
+            }
+            assert!(
+                is_descendant_of(app.world(), entity, menu_root),
+                "unexpected leaked non-menu entity {entity:?}"
+            );
+            menu_tree_count += 1;
+        }
+        assert_eq!(menu_tree_count, expected_menu_entity_count);
 
         // Verify zero duplicate active resources on IsResource entities.
         let res_names = active_resource_names(app);
@@ -397,16 +464,18 @@ mod tests {
             .collect();
         assert_eq!(cam_entities.len(), 1);
         let cam_entity = cam_entities[0];
-        let baseline_non_resource = non_resource_entities(&mut app);
-        for &entity in &baseline_non_resource {
-            if entity != cam_entity {
-                assert!(
-                    app.world().get::<Observer>(entity).is_some(),
-                    "unexpected non-observer baseline entity {entity:?}"
-                );
-            }
-        }
-        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        let baseline_persistent = persistent_baseline_entities(&mut app);
+        let home_menu_entity_count = non_resource_entities(&mut app)
+            .into_iter()
+            .filter(|e| !baseline_persistent.contains(e))
+            .count();
+        assert!(home_menu_entity_count > 0);
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
 
         // 1. MainMenu -> Solo (InGame)
         *app.world_mut().resource_mut::<ActiveSessionConfig>() =
@@ -465,11 +534,12 @@ mod tests {
         );
         assert_eq!(app.world().resource::<BuildingLayerMirror>().0.len(), 1);
 
-        // Pausing Solo stops sim tick progression.
+        // Pausing Solo stops sim tick progression and spawns PauseMenuRoot.
         app.world_mut()
             .resource_mut::<NextState<PlayState>>()
             .set_if_different(PlayState::Paused);
         app.update();
+        assert_eq!(count_with::<PauseMenuRoot>(&mut app), 1);
         let paused_tick = app.world().resource::<LocalSimWorld>().world().tick();
         app.update();
         app.update();
@@ -483,7 +553,12 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         app.update();
-        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
         let menu_active_resources = active_resource_names(&mut app);
 
         // 3. MainMenu -> Host (InGame)
@@ -551,7 +626,12 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         app.update();
-        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
         assert_eq!(active_resource_names(&mut app), menu_active_resources);
         let post_host_total_entities = app.world().entities().count_spawned();
 
@@ -581,7 +661,12 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         app.update();
-        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
         assert_eq!(active_resource_names(&mut app), menu_active_resources);
         assert_eq!(
             app.world().entities().count_spawned(),
@@ -615,7 +700,12 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         app.update();
-        assert_clean_main_menu(&mut app, cam_entity, &baseline_non_resource);
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
         assert_eq!(active_resource_names(&mut app), menu_active_resources);
         assert_eq!(
             app.world().entities().count_spawned(),
@@ -659,7 +749,11 @@ mod tests {
             .query_filtered::<Entity, With<MainCamera>>()
             .single(join_app.world())
             .expect("join MainCamera");
-        let join_baseline = non_resource_entities(&mut join_app);
+        let join_baseline = persistent_baseline_entities(&mut join_app);
+        let join_home_count = non_resource_entities(&mut join_app)
+            .into_iter()
+            .filter(|e| !join_baseline.contains(e))
+            .count();
 
         *join_app.world_mut().resource_mut::<ActiveSessionConfig>() =
             ActiveSessionConfig::join(profile.clone(), bound_host_addr, "JoinP2", 777);
@@ -704,7 +798,7 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         join_app.update();
-        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline);
+        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline, join_home_count);
 
         // 4. Canceling from Connecting -> MainMenu also tears down RemoteUdpClient cleanly.
         *join_app.world_mut().resource_mut::<ActiveSessionConfig>() =
@@ -721,6 +815,6 @@ mod tests {
             .resource_mut::<NextState<AppState>>()
             .set_if_different(AppState::MainMenu);
         join_app.update();
-        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline);
+        assert_clean_main_menu(&mut join_app, join_cam, &join_baseline, join_home_count);
     }
 }

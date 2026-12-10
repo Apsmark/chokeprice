@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 
 use bevy::prelude::*;
 use bevy::state::app::AppExtStates;
+use serde::{Deserialize, Serialize};
 use sim_core::{PlanetProfile, SimWorld};
 
 use crate::net::SessionMode;
@@ -19,9 +20,10 @@ pub enum AppState {
 }
 
 /// Active screen within [`AppState::MainMenu`].
-#[derive(SubStates, Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Reflect)]
+#[derive(
+    SubStates, Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Reflect, Serialize, Deserialize,
+)]
 #[source(AppState = AppState::MainMenu)]
-#[allow(dead_code)] // Sub-screens are wired progressively by Phase 3 menu UI stories.
 pub enum MenuScreen {
     #[default]
     Home,
@@ -36,7 +38,6 @@ pub enum MenuScreen {
 /// Simulation pause sub-state scoped strictly to [`AppState::InGame`].
 #[derive(SubStates, Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Reflect)]
 #[source(AppState = AppState::InGame)]
-#[allow(dead_code)] // Paused state is toggled by Phase 3 ESC pause overlay and tested headless.
 pub enum PlayState {
     #[default]
     Running,
@@ -54,7 +55,6 @@ pub enum InGameEnterSet {
 
 /// Source used to initialize `SimWorld` when entering a Solo or Host session.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // PreloadedWorld will also be populated by Phase 3 LoadGame `.cpsave` UI.
 pub enum SessionWorldSource {
     PlanetProfile(PlanetProfile),
     PreloadedWorld(Box<SimWorld>),
@@ -72,7 +72,6 @@ impl SessionWorldSource {
 
 /// Configuration describing the pending or active game session across state transitions.
 #[derive(Resource, Clone, Debug)]
-#[allow(dead_code)] // `default_profile` is retained for Phase 3 NewGame/Host menu resets.
 pub struct ActiveSessionConfig {
     pub mode: SessionMode,
     pub default_profile: PlanetProfile,

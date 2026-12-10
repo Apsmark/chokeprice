@@ -1,0 +1,95 @@
+(
+    title: "CHOKEPRICE",
+    subtitle: "Martian Industrial & Rival Economic Strategy",
+    pause_title: "OPERATIONS PAUSED",
+    main_items: [
+        (
+            id: "continue",
+            label: "Continue",
+            action: ContinueLatestSave,
+            requires_saves: true,
+            when_unavailable: Disable,
+        ),
+        (
+            id: "new_game",
+            label: "New Game",
+            action: OpenScreen(NewGame),
+        ),
+        (
+            id: "load_game",
+            label: "Load Game",
+            action: OpenScreen(LoadGame),
+            enabled: false,
+            badge: Some("PHASE 4"),
+        ),
+        (
+            id: "multiplayer",
+            label: "Multiplayer",
+            action: OpenScreen(Multiplayer),
+            enabled: false,
+            badge: Some("PHASE 5"),
+        ),
+        (
+            id: "mods",
+            label: "Mods",
+            action: OpenScreen(Mods),
+            enabled: false,
+            badge: Some("PHASE 6"),
+        ),
+        (
+            id: "settings",
+            label: "Settings",
+            action: OpenScreen(Settings),
+            enabled: false,
+            badge: Some("PHASE 5"),
+        ),
+        (
+            id: "about",
+            label: "About",
+            action: OpenScreen(About),
+        ),
+        (
+            id: "exit",
+            label: "Exit to Desktop",
+            action: ExitToDesktop,
+        ),
+    ],
+    pause_items: [
+        (
+            id: "resume",
+            label: "Resume",
+            action: ResumeGame,
+        ),
+        (
+            id: "save_game",
+            label: "Save Game",
+            action: PauseSaveGame,
+            enabled: false,
+            badge: Some("PHASE 4"),
+        ),
+        (
+            id: "load_game",
+            label: "Load Game",
+            action: PauseLoadGame,
+            enabled: false,
+            badge: Some("PHASE 4"),
+        ),
+        (
+            id: "settings",
+            label: "Settings",
+            action: PauseSettings,
+            enabled: false,
+            badge: Some("PHASE 5"),
+        ),
+        (
+            id: "return_menu",
+            label: "Return to Menu",
+            action: ReturnToMainMenu,
+        ),
+        (
+            id: "exit_desktop",
+            label: "Exit to Desktop",
+            action: ExitToDesktop,
+        ),
+    ],
+)

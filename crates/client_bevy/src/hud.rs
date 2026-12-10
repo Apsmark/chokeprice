@@ -404,7 +404,7 @@ fn format_net_status(session: Option<&NetSessionState>) -> (String, Color) {
 }
 
 /// Format an integer milli-unit amount with thousand separators and `.000` decimals.
-fn format_milli(value_milli: i64, show_plus: bool) -> String {
+pub(crate) fn format_milli(value_milli: i64, show_plus: bool) -> String {
     let sign = if value_milli < 0 {
         "-"
     } else if show_plus {

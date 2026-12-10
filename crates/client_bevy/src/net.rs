@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use lightyear::prelude::client::*;
 use lightyear::prelude::server::{ClientOf, Stop};
@@ -320,30 +321,35 @@ fn prepare_ingame_session(
     }
 }
 
-type NonClientPeerFilter = (With<ClientOf>, Without<Client>);
+pub(crate) type NonClientPeerFilter = (With<ClientOf>, Without<Client>);
 
-fn teardown_network_session(
-    mut commands: Commands,
-    clients_q: Query<Entity, With<Client>>,
-    client_ofs_q: Query<Entity, NonClientPeerFilter>,
-    servers_q: Query<Entity, With<Server>>,
-    mut session: ResMut<NetSessionState>,
+#[derive(SystemParam)]
+pub(crate) struct NetShutdownQueries<'w, 's> {
+    pub clients_q: Query<'w, 's, Entity, With<Client>>,
+    pub client_ofs_q: Query<'w, 's, Entity, NonClientPeerFilter>,
+    pub servers_q: Query<'w, 's, Entity, With<Server>>,
+    pub session: ResMut<'w, NetSessionState>,
+}
+
+pub(crate) fn shutdown_active_network_session(
+    commands: &mut Commands,
+    net: &mut NetShutdownQueries<'_, '_>,
 ) {
-    for entity in &clients_q {
+    for entity in &net.clients_q {
         commands.trigger(Disconnect { entity });
         commands.entity(entity).try_despawn();
     }
 
-    for entity in &servers_q {
+    for entity in &net.servers_q {
         commands.trigger(Stop { entity });
     }
-    for entity in &client_ofs_q {
+    for entity in &net.client_ofs_q {
         commands
             .entity(entity)
             .insert(Disconnected::default())
             .try_despawn();
     }
-    for entity in &servers_q {
+    for entity in &net.servers_q {
         commands.trigger(Unlink {
             entity,
             reason: UnlinkReason::ServerStopped,
@@ -351,11 +357,15 @@ fn teardown_network_session(
         commands.entity(entity).try_despawn();
     }
 
-    teardown_authoritative_server(&mut commands);
+    teardown_authoritative_server(commands);
 
-    let preserved_rejection = session.last_join_rejection.take();
-    *session = NetSessionState::from_mode(SessionMode::Solo);
-    session.last_join_rejection = preserved_rejection;
+    let preserved_rejection = net.session.last_join_rejection.take();
+    *net.session = NetSessionState::from_mode(SessionMode::Solo);
+    net.session.last_join_rejection = preserved_rejection;
+}
+
+fn teardown_network_session(mut commands: Commands, mut net: NetShutdownQueries<'_, '_>) {
+    shutdown_active_network_session(&mut commands, &mut net);
 }
 
 #[allow(clippy::too_many_arguments)]
