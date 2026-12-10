@@ -1,0 +1,24 @@
+# Audit Context: Apsmark / Chokeprice
+
+## Project Tree
+```text
+{{ source_tree }}
+```
+
+## Source Files
+{{#each files}}
+{{#if code}}
+### `{{path}}`
+```
+{{code}}
+```
+{{/if}}
+{{/each}}
+
+---
+## Evaluation Checklist
+Audit this snapshot with exact `file:line` citations across:
+1. `sim_core` determinism (no `HashMap`/`HashSet`, no `f32`/`f64`, no `thread_rng`, fixed-point `i64` overflow checks).
+2. Bevy 0.20 + `bevy_ecs_tilemap` 0.20 isometric diamond picking, Z-layering, and read-only mirroring.
+3. Lightyear 0.31 host-authoritative command validation, late-join snapshots, and desync prevention.
+4. Licensing hygiene (`// SPDX-License-Identifier: MPL-2.0` headers and clean asset boundaries).

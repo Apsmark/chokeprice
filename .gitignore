@@ -23,3 +23,8 @@ Desktop.ini
 !.vscode/extensions.json
 !.vscode/settings.json
 .idea/
+
+# Helpers
+/tools/pack.sh
+chokeprice-context.*
+chokeprice-*-context.*
