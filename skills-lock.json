@@ -7,11 +7,67 @@
       "source": "gamedev-skills/awesome-gamedev-agent-skills",
       "sourceType": "github"
     },
+    "bevy": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "37c313c073c4e7cfeca4ff576c01d6aec7c8638d06c6eab55aadd604e5cce871",
+      "skillPath": "skills/bevy/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-core-concepts": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "bae296795f101626b13bb7cae9297d8db723b78bc97d5d3329cfa7b8fc48bb4e",
+      "skillPath": "skills/bevy-core-concepts/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
     "bevy-ecs": {
       "commit": "38c4a0267b7fc7e454a53186992ba30d209f04ac",
       "computedHash": "c5861f1fb451691cad61d25a1230b8b44d458cc3dc8d7aab52be45f5d837b174",
       "skillPath": "skills/other-engines/bevy-ecs/SKILL.md",
       "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "sourceType": "github"
+    },
+    "bevy-ecs-components": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "5bb563d4b0a9e9110d55c767f6b9fe63d4a9393352b4653a79ca72fc4ea0ad76",
+      "skillPath": "skills/bevy-ecs-components/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-ecs-queries": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "1167dca52ee2cdbb676fb165f8340991f59354602940ba8bfed18caa71c2e4c0",
+      "skillPath": "skills/bevy-ecs-queries/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-ecs-systems": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "a644c2641d866a4c913d0727233eb8c789379d23b30727470501b84eb5e63333",
+      "skillPath": "skills/bevy-ecs-systems/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-save-load": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "9285899ab6016cfda1fa5d0cca3e6d4e4d4f4a63e3d5b253b098ed776e4b9be3",
+      "skillPath": "skills/bevy-save-load/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-testing": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "632fc34d8c49d3ac2fcbb78862a172e48bf8f44faccb0fb590aa996a59daf397",
+      "skillPath": "skills/bevy-testing/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
+      "sourceType": "github"
+    },
+    "bevy-ui": {
+      "commit": "475ed421de043b0a8c1d248243f1e937962dfd02",
+      "computedHash": "a1201f01f8e6367f9643a9789c9228e8b85a3dd752120d3f5935a9bc4bc774a9",
+      "skillPath": "skills/bevy-ui/SKILL.md",
+      "source": "chrisgliddon/bevy-skills",
       "sourceType": "github"
     },
     "camera-systems": {

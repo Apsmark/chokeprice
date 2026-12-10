@@ -1,0 +1,339 @@
+# Chokeprice — Reverse-Engineered User Stories & Requirements Specification
+
+**Document ID:** `SRS-CHOKEPRICE-001`  
+**Baseline Codebase Audit:** Workspace `v0.1.0` (`sim_core`, `net_protocol`, `client_bevy`, `server_headless`)  
+**Standards Conformance:** ISO/IEC/IEEE 29148:2018 (Requirements & Bidirectional Traceability), ISO/IEC 25010 (Quality Model), BDD/Gherkin (Acceptance Criteria)  
+
+> **Reverse-Engineering Audit Note:** While `README.md` still carries a legacy *"Phase 0 repository foundation"* banner, static analysis of the workspace confirms that **Sessions 1 through 4 (the playable Martian vertical slice and authoritative UDP co-op lockstep multiplayer)** are fully implemented and covered by automated tests. Every story marked `Implemented & Verified` below corresponds directly to compiled modules and test assertions in the repository.
+
+---
+
+## 1. Coding & Classification Convention
+
+1. **Immutability (ISO/IEC/IEEE 29148):** Assigned IDs (`HU-<DOM>-<NNN>`, `NFR-<QUAL>-<NNN>`) are permanent and never reassigned if a requirement is deprecated.
+2. **Gap Numbering (`+010`):** Stories within each domain increment by `10` (`010`, `020`, `030`, ...) to permit logical insertion of future backlog items without breaking git commit or PR traceability.
+3. **Lifecycle States:**
+   - `Implemented & Verified` — Code exists in workspace crates, satisfies all Gherkin acceptance criteria, and passes workspace test/lint gates.
+   - `In Progress` — Partial implementation present.
+   - `Planned` — Backlog item not yet implemented.
+
+---
+
+## 2. Epic Summary & Delivery Matrix
+
+| Epic ID | Domain | Scope | Stories / NFRs | Current Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles and ASCII isometric atlas pipeline | `HU-FND-010` – `HU-FND-020` | `Implemented & Verified` |
+| **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, canonical hashing | `HU-SIM-010` – `HU-SIM-060` | `Implemented & Verified` |
+| **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher | `HU-VIS-010` – `HU-VIS-050` | `Implemented & Verified` |
+| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, peer cursors, JSONL | `HU-NET-010` – `HU-NET-050` | `Implemented & Verified` |
+| **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
+
+---
+
+## 3. Functional User Stories (`HU-*`)
+
+### Epic `EP-FND`: Foundation & Data-Driven Content Pipeline
+
+#### `HU-FND-010` — Declarative RON Planet Profile Loading & Validation
+* **Epic:** `EP-FND` | **Crate:** `sim_core`, `assets/` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** scenario designer or player, **I want** planet dimensions, RNG seed, resource densities, solar efficiency, and starting treasury capital to be loaded and validated from declarative `.ron` files, **so that** planetary parameters remain data-driven without recompiling simulation code.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a valid `.ron` file such as `assets/planets/mars_prototype.ron` (`64x64`, seed `3288334337`, iron `1000`, silicon `800`, solar `900`, starting credits `2000000`),  
+    **When** `PlanetProfile::load_from_path` or `PlanetProfile::from_ron_str` is invoked,  
+    **Then** it parses and validates all fields and returns a `PlanetProfile`.
+  * **Given** a profile with blank `id`/`name`, dimensions outside `1..=256` (`MIN_MAP_DIM..=MAX_MAP_DIM`), or negative density/solar/credit values,  
+    **When** `PlanetProfile::validate` runs,  
+    **Then** it returns `Err(ProfileError::InvalidField(...))` without panicking.
+* **Traceability:** `crates/sim_core/src/profile.rs` (`PlanetProfile`, `ProfileError`), `assets/planets/mars_prototype.ron`, tests `mars_prototype_ron_parses_cleanly`, `rejects_invalid_dimensions_and_negative_values`.
+
+#### `HU-FND-020` — Isometric ASCII Tile Atlas Generation & Typed Index Catalog
+* **Epic:** `EP-FND` | **Crate:** `client_bevy`, `tools/` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** developer, **I want** a deterministic atlas generator script and typed Rust index constants for terrain diamonds, CP437/ASCII building glyphs, and UI overlays, **so that** rendering code never relies on magic tile indices.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `tools/gen_atlas.py` and `crates/client_bevy/src/atlas.rs`,  
+    **When** the client loads `assets/glyphs/chokeprice_iso_atlas.png` (`512x64` px, `8x2` grid of `64x32` px tiles),  
+    **Then** indices `0..=15` map deterministically to terrain (`TILE_MARS_REGOLITH`..`TILE_GEOTHERMAL_VENT`), highlights (`TILE_CLAIMED_BORDER`..`TILE_INVALID_HIGHLIGHT`), and ASCII glyphs (`#`, `=`, `^`, `$`, `!`, `@`, `*`, `?`).
+* **Traceability:** `tools/gen_atlas.py`, `crates/client_bevy/src/atlas.rs` (`ATLAS_ASSET_PATH`, `TILE_*` constants).
+
+---
+
+### Epic `EP-SIM`: Deterministic Factory & Economy Simulation (`sim_core`)
+
+#### `HU-SIM-010` — Seeded Procedural Planet Terrain Generation
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** each planet seed to deterministically generate Martian regolith, impassable basalt ridges, and clustered iron and silicon deposits while keeping the center spawn zone clear, **so that** every run offers fair starting ground and bit-identical terrain across all peers.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a `PlanetProfile` with `seed = S` and dimensions `width x height`,  
+    **When** `TerrainGrid::generate(&profile)` executes using `ChaCha8Rng`,  
+    **Then** it carves meandering `BasaltRidge` obstacles (`(area / 450).clamp(1, 24)` ridges) outside the `5x5` center safe zone (`in_center_safe_zone`) and grows connected clusters of `IronSeam` (`6..=14` tiles) and `SiliconVein` (`5..=12` tiles) proportional to `iron_density_milli` and `silicon_density_milli`.
+  * **Given** two runs initialized with the exact same `PlanetProfile`,  
+    **When** `TerrainGrid::generate` completes,  
+    **Then** both grids are bit-for-bit identical across platforms.
+* **Traceability:** `crates/sim_core/src/mapgen.rs` (`TerrainGrid`, `carve_basalt_ridge`, `grow_resource_cluster`), tests `same_seed_produces_bit_identical_terrain`, `mars_prototype_generates_all_four_clustered_terrain_types`.
+
+#### `HU-SIM-020` — Atomic Building Placement & Demolition with Precondition Validation
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** structure placement and demolition commands to validate tick synchronization, bounds, terrain buildability, resource deposit requirements, occupancy, and treasury credits atomically, **so that** invalid or conflicting actions fail cleanly without corrupting simulation state.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `PlayerCommand::PlaceBuilding { pos, kind }` at `tick`,  
+    **When** `SimWorld::apply_command` executes,  
+    **Then** it validates `tick == self.tick` (`StaleTick`), in-bounds coordinates (`OutOfBounds`), `terrain.is_buildable()` (`UnbuildableTerrain` on `BasaltRidge`), empty tile (`TileOccupied`), deposit presence when `kind == BuildingKind::Extractor` (`NoResourceDeposit`), and `credits_milli >= kind.build_cost_milli()` (`InsufficientCredits`, where `Extractor = 100.000`, `Conduit = 5.000`, `Processor = 250.000`, `ExportHub = 400.000`).
+  * **Given** all placement preconditions pass,  
+    **When** the command commits,  
+    **Then** `credits_milli` is reduced by `cost_milli`, the `Building` is inserted with `placed_by = player_id`, and `SimEvent::BuildingPlaced` is returned.
+  * **Given** `PlayerCommand::DemolishBuilding { pos }` on an occupied tile,  
+    **When** `SimWorld::apply_command` commits,  
+    **Then** the building is removed, `50%` of its build cost (`demolish_refund_milli`) is refunded to `CompanyTreasury`, and `SimEvent::BuildingDemolished` is returned.
+  * **Given** any precondition check fails,  
+    **When** `Err(CommandError)` is returned,  
+    **Then** `SimWorld::state_hash()` remains completely unchanged.
+* **Traceability:** `crates/sim_core/src/command.rs` (`PlayerCommand`, `SimEvent`, `CommandError`), `crates/sim_core/src/economy.rs` (`COST_*_MILLI`), `crates/sim_core/src/world.rs` (`SimWorld::apply_command`), tests `rejects_invalid_commands_without_mutating_state_hash`, `place_deducts_exact_cost_and_demolish_refunds_fifty_percent`, `atomic_race_two_players_same_tile_same_tick`, `atomic_race_two_players_last_credits_same_tick`.
+
+#### `HU-SIM-030` — Deterministic 4-Connected Building Network Partitioning
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** factory builder, **I want** orthogonally adjacent structures (`Extractor`, `Conduit`, `Processor`, `ExportHub`) to automatically merge into connected networks with deterministic canonical IDs, **so that** logistics routing works without manual pipe-direction micro-management.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a `BTreeMap<TilePos, Building>` on a `width x height` grid,  
+    **When** `compute_networks` runs BFS in ascending `TilePos` order,  
+    **Then** every 4-connected component of buildings is assigned `NetworkId(min_tile_pos)` where `min_tile_pos` is the lexicographically smallest coordinate in that component.
+  * **Given** two disjoint networks bridged by placing a `Conduit` between them,  
+    **When** `compute_networks` recomputes,  
+    **Then** all tiles in both components unify under the smaller `NetworkId`, while unrelated components keep their existing `NetworkId`.
+* **Traceability:** `crates/sim_core/src/network.rs` (`compute_networks`), `crates/sim_core/src/types.rs` (`NetworkId`), tests `disjoint_components_merge_when_bridged_by_conduit`, `untouched_component_keeps_stable_network_id`.
+
+#### `HU-SIM-040` — 10 Hz Production Chain & Shared Treasury Revenue Simulation
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** company operator, **I want** connected networks of Extractors, Processors, and Export Hubs to mine ore, smelt Refined Alloy at a 2:1 ratio, sell exports into the shared treasury, and track rolling 1-second income rate on every 10 Hz tick, **so that** factory throughput translates directly into capital growth.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a connected network with solar efficiency `solar > 0`, an `Extractor` on a resource seam, a `Processor`, and an `ExportHub`,  
+    **When** `SimWorld::step()` advances one 10 Hz tick:  
+    1. Each `Extractor` mines `200 * density * solar` milli-ore into `buffer_milli` (capped at `2_000` milli-ore).  
+    2. Each `Processor` draws up to `200 * solar` milli-ore from connected extractors (Iron seams first, then Silicon veins, in ascending `TilePos` order) and smelts `ORE_PER_ALLOY (2)` ore into `1` `RefinedAlloy`.  
+    3. `ExportHub`s distribute `network_alloy_milli` evenly via ceiling division and sell each `1.000` alloy for `15.000` credits (`ALLOY_PRICE_MILLI = 15_000`).
+  * **Given** tick income `tick_income_milli` is recorded,  
+    **When** `CompanyTreasury::record_tick_income` updates the 10-slot circular buffer (`income_ring`),  
+    **Then** `credits_milli`, `lifetime_revenue_milli`, `lifetime_alloy_exported_milli`, and rolling `credits_per_sec_milli` reflect exact fixed-point totals.
+* **Traceability:** `crates/sim_core/src/world.rs` (`SimWorld::step`, `CompanyTreasury`), `crates/sim_core/src/economy.rs`, tests `connected_chain_extracts_smelts_exports_and_tracks_rolling_rate`, `silicon_vein_chain_and_zero_solar_stall`.
+
+#### `HU-SIM-050` — Per-Building Operational Stall Diagnostics
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Should Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** disconnected, unpowered, or input-starved buildings to record explicit stall reasons (`NoPowerOrLink` or `NoInput`) on every tick, **so that** production bottlenecks are immediately diagnosable.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a planet with `solar_efficiency_milli == 0` OR a production building missing its required network counterpart (`Extractor` without `Processor`, `Processor` without `ExportHub`, `ExportHub` without `Processor`),  
+    **When** `SimWorld::step()` runs,  
+    **Then** `building.stall` is set to `Some(StallReason::NoPowerOrLink)`.
+  * **Given** a linked `Processor` or `ExportHub` that receives `0` ore/alloy on a tick (or an `Extractor` with `0` yield),  
+    **When** `SimWorld::step()` runs,  
+    **Then** `building.stall` is set to `Some(StallReason::NoInput)`, whereas passive `Conduit` tiles always clear `stall = None`.
+* **Traceability:** `crates/sim_core/src/types.rs` (`StallReason`), `crates/sim_core/src/world.rs` (`SimWorld::step`), test `stall_reasons_for_unlinked_and_starved_buildings`.
+
+#### `HU-SIM-060` — Canonical Postcard World Serialization & Blake3 State Hashing
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** deterministic simulation engine, **I want** canonical byte serialization and cryptographic `blake3` world hashing over `tick`, `profile`, `terrain`, `buildings`, and `treasury`, **so that** snapshots and lockstep checksums verify state equivalence in $O(N)$ time.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** any `SimWorld` instance,  
+    **When** `canonical_bytes()` and `state_hash()` are called,  
+    **Then** `state_hash()` equals `*blake3::hash(&world.canonical_bytes()).as_bytes()`.
+  * **Given** canonical bytes transmitted over the network,  
+    **When** `SimWorld::from_canonical_bytes(&bytes)` decodes them,  
+    **Then** it validates `PlanetProfile`, verifies `terrain.len() == width * height`, recomputes `networks`, and produces an identical `state_hash()`.
+* **Traceability:** `crates/sim_core/src/world.rs` (`SimWorld::canonical_bytes`, `from_canonical_bytes`, `state_hash`, `SnapshotError`), test `state_hash_matches_canonical_postcard_bytes_and_changes_on_mutation`.
+
+---
+
+### Epic `EP-VIS`: Isometric ASCII Viewport, Controls & QoL HUD (`client_bevy`)
+
+#### `HU-VIS-010` — Read-Only 3-Layer Isometric Diamond Tilemap Renderer
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** the Martian surface, structures, and interactive overlays rendered on three distinct `Z`-ordered isometric diamond layers that mirror `LocalSimWorld` read-only, **so that** glyphs never z-fight and UI/rendering code cannot mutate simulation state.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `IsometricMapPlugin` running with `TilemapType::Isometric(IsoCoordSystem::Diamond)` (`64x32` px tiles, `TilemapAnchor::Center`),  
+    **When** `LocalSimWorld` updates,  
+    **Then** Layer 0 (`TerrainTilemap`, `Z = 0.0`) renders terrain diamonds, Layer 1 (`BuildingTilemap`, `Z = 1.0`) diff-syncs ASCII structure glyphs (`#`, `=`, `^`, `$`), and Layer 2 (`OverlayTilemap`, `Z = 2.0`) renders stalled `!` alerts, remote peer `@` cursors, and hover highlights (`TILE_HOVER_HIGHLIGHT` vs. `TILE_INVALID_HIGHLIGHT`).
+  * **Given** any screen cursor position inside the viewport,  
+    **When** `update_hovered_tile` projects viewport coordinates into isometric map space,  
+    **Then** `HoveredTile` resolves the exact `(x, y)` `TilePos` across all `64x64` tiles or `None` outside the diamond.
+* **Traceability:** `crates/client_bevy/src/map.rs` (`IsometricMapPlugin`, `TerrainLayer`, `BuildingLayer`, `OverlayLayer`, `update_hovered_tile`, `diff_sync_tilemap_layer`), `crates/client_bevy/src/sim.rs` (`LocalSimWorld`), test `isometric_diamond_picking_round_trips_every_tile`.
+
+#### `HU-VIS-020` — Smooth Orthographic Pan & Zoom Camera Controls
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** smooth keyboard panning, 1:1 middle-mouse drag panning, and scroll-wheel zooming centered initially on the map midpoint, **so that** I can inspect individual machines or survey the full `64x64` planet effortlessly.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `CameraControlsPlugin` at `Startup`,  
+    **When** `MainCamera` (`Camera2d`) spawns,  
+    **Then** it centers on tile `(width / 2, height / 2)` at `DEFAULT_ZOOM_SCALE = 1.0`.
+  * **Given** player input during `Update`,  
+    **When** pressing `WASD`/Arrow keys (`520.0` u/s), dragging Middle Mouse (1:1 world-delta grab), or scrolling mouse wheel/trackpad (`0.88` zoom factor per notch),  
+    **Then** `CameraController` clamps scale within `0.5..=3.5` (`MIN_ZOOM_SCALE..=MAX_ZOOM_SCALE`) and interpolates smoothly via frame-rate-independent exponential smoothing (`LAMBDA = 14.0`).
+* **Traceability:** `crates/client_bevy/src/camera.rs` (`CameraControlsPlugin`, `MainCamera`, `CameraController`, `camera_controls`).
+
+#### `HU-VIS-030` — Construction Hotkeys (`1`–`4`), Click Placement, Orthogonal Conduit Drag-Paint & Demolish
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** instant hotkeys (`1`–`4`) to switch building tools, left-click to place structures, left-drag to paint unbroken orthogonal conduit lines, and right-click to demolish structures, **so that** building long logistics networks requires minimal clicks.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `InputPlugin` active and the pointer not hovering over a UI `Node`,  
+    **When** pressing `1`–`4` (or `Numpad1`–`4`),  
+    **Then** `SelectedTool` switches between `Extractor`, `Conduit`, `Processor`, and `ExportHub`.
+  * **Given** `SelectedTool` is `BuildingKind::Conduit` and Left Mouse is held while dragging across tiles,  
+    **When** `orthogonal_path_steps(prev, current)` computes intermediate coordinates,  
+    **Then** an unbroken 4-connected Manhattan sequence of `PlaceBuilding { kind: Conduit }` commands is queued with `suppress_occupied_toast = true`.
+  * **Given** Right Mouse is clicked over a valid map tile,  
+    **When** `handle_build_mouse_input` runs,  
+    **Then** `PlayerCommand::DemolishBuilding { pos }` is pushed to `PendingCommands`.
+* **Traceability:** `crates/client_bevy/src/input.rs` (`InputPlugin`, `SelectedTool`, `handle_tool_hotkeys`, `handle_build_mouse_input`, `orthogonal_path_steps`), test `orthogonal_drag_path_is_four_connected_without_gaps`.
+
+#### `HU-VIS-040` — Live Economy Top-Bar HUD, Tile Inspector & Auto-Dismissing Error Toasts
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** a clean top bar displaying planet name, live credits (`+X.XXX cr/s`), active tool cost, and multiplayer sync badge, alongside a bottom-left tile inspector and auto-fading error toasts, **so that** all economic and operational diagnostics are visible at a glance.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `HudPlugin` initialized at `Startup`,  
+    **When** simulation or input state changes,  
+    **Then** `TopBarHud` displays formatted milli-credits (`2,000.000`, `+13.500 cr/s`), active tool `[key] Name (glyph) cost cr`, and peer/sync status (`Mode: SOLO`, `CONNECTING`, `SYNC OK`, or `DESYNC @ tN`).
+  * **Given** the cursor hovers over tile `(x, y)`,  
+    **When** `update_status_bar` runs,  
+    **Then** `StatusBar` displays `Tile (XX, YY) | <Terrain>` plus `| <Building> (Active)` or `| <Building> (STALLED: <Reason>)`, or `Tile (--, --) | Off Map` when off-grid.
+  * **Given** a command fails validation or a network error occurs,  
+    **When** `HudToast::show` is triggered,  
+    **Then** `ErrorToast` becomes `Visibility::Visible` with `! <message>` and automatically hides after `2.5` seconds (`TOAST_DURATION_SECS`).
+* **Traceability:** `crates/client_bevy/src/hud.rs` (`HudPlugin`, `TopBarHud`, `ErrorToast`, `StatusBar`, `format_milli`), `crates/client_bevy/src/sim.rs` (`HudToast`), test `formats_milli_units_cleanly`.
+
+#### `HU-VIS-050` — Multi-Mode Client CLI Launcher (`--solo`, `--host`, `--join`)
+* **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** to launch `client_bevy` in solo play, host-client co-op, or remote client join mode from the command line with custom planet profiles and debug trace paths, **so that** single-player and co-op sessions use the exact same client binary.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** CLI arguments passed to `parse_args_from`,  
+    **When** `--solo` (or no mode flag), `--host [--port 5000] [--bind 0.0.0.0] [--name P1]`, or `--join <ip:port> [--name Peer] [--client-id <u64>]` is supplied,  
+    **Then** `ClientCli` configures `LaunchMode` and sets a descriptive window title (`[SOLO]`, `[HOST :port]`, or `[JOIN addr]`).
+  * **Given** conflicting mode flags (e.g. `--host` combined with `--join` or `--solo`),  
+    **When** `parse_args_from` runs,  
+    **Then** it rejects the invocation with a clear error message.
+* **Traceability:** `crates/client_bevy/src/cli.rs` (`ClientCli`, `LaunchMode`, `parse_args_from`), `crates/client_bevy/src/main.rs`, tests `parses_solo_host_and_join_modes`, `rejects_conflicting_mode_flags`.
+
+---
+
+### Epic `EP-NET`: Authoritative Multiplayer Lockstep & Desync Diagnostics
+
+#### `HU-NET-010` — Dual-Channel Lightyear 0.31 Wire Protocol & Peer Identity Helpers
+* **Epic:** `EP-NET` | **Crate:** `net_protocol` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** multiplayer transport layer, **I want** compact `postcard`-serialized messages routed across a reliable ordered channel for authoritative commands/snapshots and a 15 Hz sequenced unreliable channel for cursor presence, **so that** bandwidth stays flat regardless of factory scale.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `ProtocolPlugin` added after `ServerPlugins` / `ClientPlugins` at `10 Hz` (`100 ms` tick duration),  
+    **When** the app finalizes,  
+    **Then** `ReliableOrderedChannel` (bidirectional ordered reliable) and `CursorUnreliableChannel` (bidirectional sequenced unreliable, `15 Hz`, `retry_unsent_messages = false`) are registered alongside all 9 typed wire messages (`ClientHello`, `ClientCommandRequest`, `ClientCursorUpdate`, `WorldSnapshot`, `PeerRoster`, `AcceptedCommandBatch`, `CommandRejected`, `ChecksumReport`, `PeerCursorBatch`).
+  * **Given** any raw player display string and `PlayerId`,  
+    **When** `sanitize_peer_name` and `peer_color_for_id` execute,  
+    **Then** control characters are stripped, names are clamped to `16` chars (`MAX_PEER_NAME_LEN`) with `P<id>` fallback, and a deterministic RGB color is chosen from `PEER_COLOR_PALETTE`.
+* **Traceability:** `crates/net_protocol/src/lib.rs` (`ProtocolPlugin`, `sanitize_peer_name`, `peer_color_for_id`), `crates/net_protocol/src/channels.rs`, `crates/net_protocol/src/messages.rs`, tests `sanitize_peer_name_clamps_and_falls_back`, `protocol_plugin_registers_messages_and_channels`.
+
+#### `HU-NET-020` — Dedicated Headless & In-Process Co-op Authoritative Server
+* **Epic:** `EP-NET` | **Crate:** `server_headless`, `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** co-op host, **I want** a shared `AuthoritativeServerPlugin` used identically by `server_headless` and `client_bevy --host` that orders concurrent player commands deterministically and rejects losing race commands selectively, **so that** co-op players share one treasury and world without rule divergence.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `AuthoritativeServerPlugin` running either inside `server_headless` or alongside a `Linked` in-process `HostClient` (`client_bevy --host`),  
+    **When** multiple clients submit `ClientCommandRequest`s during the same `100 ms` tick window,  
+    **Then** `step_authoritative_sim` sorts queued commands by `(player_id, client_seq, arrival_order)`, executes `SimWorld::apply_command`, sends targeted `CommandRejected` only to clients whose commands failed validation/race, and broadcasts `AcceptedCommandBatch` to all welcomed peers.
+  * **Given** a peer connects, updates their name via `ClientHello`, or disconnects,  
+    **When** `PreUpdate` systems run,  
+    **Then** `ConnectedPeerRegistry` allocates monotonic `PlayerId(1..)`, prunes disconnected entities, and broadcasts an updated `PeerRoster` sorted by `PlayerId`.
+* **Traceability:** `crates/server_headless/src/lib.rs` (`AuthoritativeServerPlugin`, `AuthoritativeSimWorld`, `ConnectedPeerRegistry`, `step_authoritative_sim`), `crates/server_headless/src/main.rs`, `crates/client_bevy/src/net.rs` (`SessionMode::Host`), integration tests in `crates/server_headless/tests/coop_lockstep.rs`.
+
+#### `HU-NET-030` — Initial & Mid-Session Late-Join `WorldSnapshot` Synchronization
+* **Epic:** `EP-NET` | **Crate:** `server_headless`, `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** co-op player joining at session start or mid-game, **I want** the server to send a complete `blake3`-verified `WorldSnapshot` with my assigned `PlayerId` and seamlessly replay subsequent `AcceptedCommandBatch` ticks, **so that** late joiners converge to bit-identical simulation state at any tick.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a new `ClientOf` entity connects and completes handshake,  
+    **When** `welcome_new_peers` runs,  
+    **Then** it serializes `WorldSnapshot::from_world(player_id, sim.world())` and sends it over `ReliableOrderedChannel` before any subsequent tick batches.
+  * **Given** a joining client receives `WorldSnapshot`,  
+    **When** `WorldSnapshot::restore_world()` verifies `actual_hash == snapshot.state_hash`,  
+    **Then** `LocalSimWorld` replaces its state, sets `local_player_id`, drops stale batches `< snap_tick`, and replays all buffered `AcceptedCommandBatch` ticks in lockstep.
+* **Traceability:** `crates/server_headless/src/lib.rs` (`welcome_new_peers`), `crates/net_protocol/src/messages.rs` (`WorldSnapshot::from_world`, `restore_world`), `crates/client_bevy/src/net.rs` (`recv_world_snapshots`, `replay_ready_batches`), test `two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts`.
+
+#### `HU-NET-040` — Throttled 15 Hz Remote Peer `@` Cursors & Floating `[Name]` Tags
+* **Epic:** `EP-NET` | **Crate:** `net_protocol`, `server_headless`, `client_bevy` | **Priority:** `Should Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** co-op player, **I want** to see remote teammates' hovered tiles rendered as color-coded `@` glyphs with floating `[Name]` labels on Layer 2, **so that** we can coordinate factory layout in real time without colliding on tiles.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a connected client with `has_snapshot == true`,  
+    **When** `HoveredTile` changes,  
+    **Then** `send_local_cursor_throttled` transmits `ClientCursorUpdate` over `CursorUnreliableChannel` at most every `1/15` s (`CURSOR_SEND_INTERVAL`).
+  * **Given** the server receives cursor updates from peers,  
+    **When** `broadcast_cursors_throttled` fires at `15 Hz` with `cursors_dirty == true`,  
+    **Then** it broadcasts `PeerCursorBatch`, and remote clients render each non-local peer's `@` glyph (`TILE_GLYPH_PEER_CURSOR`) and `Text2d` `[Name]` tag (`PeerCursorLabel`) tinted in `peer.color_rgb`.
+* **Traceability:** `crates/client_bevy/src/net.rs` (`send_local_cursor_throttled`, `recv_peer_cursors`), `crates/server_headless/src/lib.rs` (`drain_client_cursors`, `broadcast_cursors_throttled`), `crates/client_bevy/src/map.rs` (`sync_overlay_layer`, `sync_peer_cursor_labels`, `PeerCursorLabel`).
+
+#### `HU-NET-050` — Periodic 50-Tick Checksum Verification & Structured JSONL Desync Telemetry
+* **Epic:** `EP-NET` | **Crate:** `net_protocol`, `server_headless`, `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** developer and multiplayer host, **I want** periodic 50-tick `ChecksumReport` broadcasts and optional per-tick JSONL trace files (`--debug-jsonl` / `CHOKEPRICE_DEBUG_JSONL`), **so that** any state divergence is immediately surfaced on the HUD and isolatable to the exact diverging tick and command batch.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `next_tick.0 % 50 == 0` (`CHECKSUM_INTERVAL_TICKS`),  
+    **When** `step_authoritative_sim` completes a simulation step,  
+    **Then** the server broadcasts `ChecksumReport { tick: next_tick, state_hash }` over `ReliableOrderedChannel`, and clients compare `sim.world().state_hash()` against `expected_hash`, setting `SyncStatus::SyncOk` on match or `SyncStatus::Desync` + error toast on mismatch.
+  * **Given** `--debug-jsonl <path>` or `CHOKEPRICE_DEBUG_JSONL=<path>` is configured,  
+    **When** each 10 Hz tick advances on server or client,  
+    **Then** `JsonlDesyncLogger::record` writes one valid JSON line containing `tick`, `role` (`"host"`, `"client"`, or `"headless_server"`), `peer_id`, `command_hash`, and `state_hash`.
+* **Traceability:** `crates/net_protocol/src/debug_jsonl.rs` (`JsonlDesyncLogger`, `DesyncLogEntry`, `DesyncLogRole`), `crates/server_headless/src/lib.rs` (`step_authoritative_sim`), `crates/client_bevy/src/net.rs` (`recv_checksum_reports`, `verify_current_tick_checksum`), tests `jsonl_logger_writes_valid_single_line_records`, `host_client_and_remote_udp_client_maintain_lockstep`.
+
+---
+
+### Epic `EP-DEV`: Developer Observability & Non-Functional Requirements (`NFR-*`)
+
+#### `HU-DEV-010` — Feature-Gated Bevy Remote Protocol (`dev-brp`) Visual Smoke Inspection
+* **Epic:** `EP-DEV` | **Crate:** `client_bevy` | **Priority:** `Should Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** developer or AI coding agent, **I want** `RemotePlugin` and `BrpExtrasPlugin` exposed behind `#[cfg(feature = "dev-brp")]`, **so that** automated visual smoke checks can query ECS entities, capture window screenshots, read logs, and cleanly shut down the client.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `client_bevy` compiled with `--features dev-brp` (enabled in `[workspace.metadata.dev]`),  
+    **When** the client launches,  
+    **Then** `RemotePlugin::default()` and `BrpExtrasPlugin` attach to the Bevy `App` to serve BRP queries and `brp_extras/screenshot` / `brp_extras/shutdown` requests.
+* **Traceability:** `crates/client_bevy/Cargo.toml`, `crates/client_bevy/src/main.rs` (`#[cfg(feature = "dev-brp")]`), `.agents/skills/brp-visual-smoke/SKILL.md`.
+
+#### `NFR-DET-010` — Bit-for-Bit Cross-Platform Simulation Determinism
+* **Category:** Reliability / Determinism (ISO/IEC 25010) | **Scope:** `crates/sim_core`, `crates/net_protocol` | **Status:** `Implemented & Verified`
+* **Specification:** Production code in `sim_core` and `net_protocol` shall prohibit `HashMap`, `HashSet`, floating-point types (`f32`/`f64`), OS-seeded RNG (`thread_rng`/`random`), and wall-clock APIs (`Instant`/`SystemTime`). All collections shall use ordered `BTreeMap`/`BTreeSet` or deterministic `Vec` indexing, all fractional values shall use `i64` milli-units (`1_000 == 1.000`) with `i128` intermediates and saturating/checked arithmetic, and all PRNG shall use seeded `ChaCha8Rng`.
+* **Verification:** `sim-determinism-gate` ripgrep audit + `cargo test -p sim_core` (including `crates/sim_core/tests/parity.rs`).
+
+#### `NFR-REL-010` — Strict Crate Boundary Isolation & Read-Only Client Mirroring
+* **Category:** Maintainability / Modularity (ISO/IEC 25010) | **Scope:** Workspace (`Cargo.toml`, all crates) | **Status:** `Implemented & Verified`
+* **Specification:** `sim_core` shall maintain zero dependencies on `bevy`, `bevy_ecs_tilemap`, or `lightyear`; `server_headless` and `net_protocol` shall maintain zero rendering/windowing/audio dependencies; and `client_bevy` presentation/camera/input/HUD systems shall access `LocalSimWorld` exclusively through its immutable `.world(&self) -> &SimWorld` accessor, mutating world state solely via typed `PlayerCommand` dispatch or verified `WorldSnapshot` replacement.
+* **Verification:** Workspace `Cargo.toml` dependency manifests, private `LocalSimWorld::world` field visibility in `crates/client_bevy/src/sim.rs`, and `cargo check --workspace`.
+
+#### `NFR-SEC-010` — Memory Safety, Panic-Free Production Paths & Release BRP Exclusion
+* **Category:** Security & Reliability (ISO/IEC 25010) | **Scope:** Workspace (`Cargo.toml`, `client_bevy`) | **Status:** `Implemented & Verified`
+* **Specification:** The workspace shall enforce `unsafe_code = "deny"`, `clippy::correctness = "deny"`, and `clippy::unwrap_used = "deny"` across all crates, and `client_bevy` builds compiled with `--no-default-features` shall completely exclude `bevy_remote` and `bevy_brp_extras` from the binary.
+* **Verification:** `Cargo.toml` `[workspace.lints]`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo check -p client_bevy --no-default-features`.
+
+#### `NFR-LEG-010` — Three-Layer Legal, Asset & Trademark Hygiene
+* **Category:** Compliance / Governance | **Scope:** Repository-wide | **Status:** `Implemented & Verified`
+* **Specification:** Every `.rs`, `.py`, and `.sh` source file shall carry `// SPDX-License-Identifier: MPL-2.0` (`# SPDX-License-Identifier: MPL-2.0` in Python/shell) on line 1; non-code assets under `assets/` shall remain governed by `assets/LICENSE-ASSETS` (All Rights Reserved); and **Apsmark** / **Chokeprice** marks shall remain reserved under `TRADEMARKS.md`.
+* **Verification:** Header inspection across `crates/**/*.rs` and `tools/gen_atlas.py`, `LICENSE`, `assets/LICENSE-ASSETS`, and `TRADEMARKS.md`.
+
+---
+
+## 4. Bidirectional Requirements Traceability Matrix (ISO/IEC/IEEE 29148)
+
+| ID | Story / Requirement Title | Primary Code Artifacts | Verification Evidence |
+| :--- | :--- | :--- | :--- |
+| **`HU-FND-010`** | Declarative RON Planet Profiles | `sim_core/src/profile.rs`, `assets/planets/mars_prototype.ron` | `profile::tests::mars_prototype_ron_parses_cleanly` |
+| **`HU-FND-020`** | Isometric ASCII Tile Atlas & Indices | `tools/gen_atlas.py`, `client_bevy/src/atlas.rs` | `atlas.rs` constants & `brp-visual-smoke` |
+| **`HU-SIM-010`** | Seeded Procedural Planet Terrain | `sim_core/src/mapgen.rs` (`TerrainGrid::generate`) | `mapgen::tests::same_seed_produces_bit_identical_terrain` |
+| **`HU-SIM-020`** | Atomic Place & Demolish Commands | `sim_core/src/command.rs`, `world.rs::apply_command` | `world::tests::rejects_invalid_commands_without_mutating_state_hash` |
+| **`HU-SIM-030`** | 4-Connected Network Partitioning | `sim_core/src/network.rs` (`compute_networks`) | `network::tests::disjoint_components_merge_when_bridged_by_conduit` |
+| **`HU-SIM-040`** | 10 Hz Production & Treasury Economy | `sim_core/src/world.rs::step`, `economy.rs` | `world::tests::connected_chain_extracts_smelts_exports_and_tracks_rolling_rate` |
+| **`HU-SIM-050`** | Per-Building Stall Diagnostics | `sim_core/src/types.rs` (`StallReason`), `world.rs::step` | `world::tests::stall_reasons_for_unlinked_and_starved_buildings` |
+| **`HU-SIM-060`** | Canonical Snapshot & Blake3 Hash | `sim_core/src/world.rs` (`canonical_bytes`, `state_hash`) | `world::tests::state_hash_matches_canonical_postcard_bytes_and_changes_on_mutation` |
+| **`HU-VIS-010`** | 3-Layer Isometric Diamond Tilemap | `client_bevy/src/map.rs`, `client_bevy/src/sim.rs` | `map::tests::isometric_diamond_picking_round_trips_every_tile` |
+| **`HU-VIS-020`** | Smooth Orthographic Camera Controls | `client_bevy/src/camera.rs` (`CameraControlsPlugin`) | `camera.rs` + `brp-visual-smoke` |
+| **`HU-VIS-030`** | Hotkeys `1`–`4` & Conduit Drag-Paint | `client_bevy/src/input.rs` (`orthogonal_path_steps`) | `input::tests::orthogonal_drag_path_is_four_connected_without_gaps` |
+| **`HU-VIS-040`** | Economy HUD, Inspector & Toasts | `client_bevy/src/hud.rs`, `sim.rs` (`HudToast`) | `hud::tests::formats_milli_units_cleanly` |
+| **`HU-VIS-050`** | Multi-Mode Client CLI Launcher | `client_bevy/src/cli.rs`, `client_bevy/src/main.rs` | `cli::tests::parses_solo_host_and_join_modes` |
+| **`HU-NET-010`** | Dual-Channel Lightyear Wire Protocol | `net_protocol/src/lib.rs`, `channels.rs`, `messages.rs` | `net_protocol::tests::protocol_plugin_registers_messages_and_channels` |
+| **`HU-NET-020`** | Authoritative Server & Race Tie-Break | `server_headless/src/lib.rs`, `src/main.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
+| **`HU-NET-030`** | Initial & Late-Join Snapshot Sync | `server_headless/src/lib.rs`, `client_bevy/src/net.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
+| **`HU-NET-040`** | 15 Hz Peer `@` Cursors & `[Name]` Tags | `net_protocol`, `server_headless`, `client_bevy/src/map.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
+| **`HU-NET-050`** | 50-Tick Checksums & JSONL Logging | `net_protocol/src/debug_jsonl.rs`, `server_headless`, `net.rs` | `debug_jsonl::tests::jsonl_logger_writes_valid_single_line_records`, `coop_lockstep` |
+| **`HU-DEV-010`** | Feature-Gated `dev-brp` Smoke Check | `client_bevy/src/main.rs`, `brp-visual-smoke/SKILL.md` | `cargo check -p client_bevy --features dev-brp` |
+| **`NFR-DET-010`** | Cross-Platform Determinism | `crates/sim_core`, `crates/net_protocol` | `sim-determinism-gate`, `sim_core/tests/parity.rs` |
+| **`NFR-REL-010`** | Crate Isolation & Read-Only Mirror | `Cargo.toml`, `client_bevy/src/sim.rs` | `cargo check --workspace` |
+| **`NFR-SEC-010`** | Memory Safety & Panic-Free Code | `Cargo.toml` (`[workspace.lints]`) | `cargo clippy --workspace --all-targets -- -D warnings` |
+| **`NFR-LEG-010`** | Three-Layer Legal & Trademark Hygiene | `LICENSE`, `assets/LICENSE-ASSETS`, `TRADEMARKS.md` | SPDX header audit across all `.rs` and `.py` files |
+```[cite: 1]
