@@ -1,0 +1,47 @@
+Chokeprice Asset License (All Rights Reserved)
+=============================================
+
+Copyright (c) 2026 Apsmark. All Rights Reserved.
+
+Scope
+-----
+This license governs all non-code creative and data assets located under the
+`assets/` directory of the Chokeprice repository (and any copies thereof),
+including without limitation:
+
+- 2D/isometric art, ASCII/CP437 tilesets, sprites, textures, and UI graphics
+- Audio files, sound effects, and music
+- Handcrafted planets, scenarios, lore, and curated game data files
+
+Note: Source code in this repository is licensed separately under the Mozilla
+Public License Version 2.0 (`LICENSE`). This Asset License applies exclusively
+to assets under `assets/`.
+
+Permitted Uses
+--------------
+You are granted a limited, non-exclusive, non-transferable, revocable license
+strictly to:
+
+1. Download, store, and use the unmodified assets locally for the sole purpose
+   of compiling, testing, and running unmodified or personal local builds of
+   Chokeprice.
+2. View and study the assets while developing contributions intended for
+   Chokeprice.
+
+Prohibited Uses
+---------------
+Except as expressly permitted above or by prior written permission from Apsmark,
+you may NOT:
+
+1. Redistribute, sell, sublicense, lease, or commercially exploit any assets,
+   whether standalone, modified, or bundled inside another project or fork.
+2. Include these assets in commercial distributions, paid builds, asset packs,
+   or third-party games/applications.
+3. Use these assets to train machine learning or generative AI models.
+
+Forks
+-----
+Code forks created under the MPL-2.0 must remove or replace all assets covered
+by this file before distributing builds or modified repositories unless written
+authorization has been obtained from Apsmark. For branding rules, see
+`TRADEMARKS.md`.

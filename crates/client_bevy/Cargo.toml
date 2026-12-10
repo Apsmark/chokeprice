@@ -1,0 +1,27 @@
+[package]
+name = "client_bevy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+audio = ["bevy/audio"]
+dev-brp = ["bevy/bevy_remote", "dep:bevy_brp_extras"]
+
+[dependencies]
+bevy = { workspace = true, features = ["2d", "ui", "png"] }
+bevy_brp_extras = { workspace = true, optional = true }
+bevy_ecs_tilemap.workspace = true
+blake3.workspace = true
+lightyear = { workspace = true, features = ["client", "server", "netcode", "udp"] }
+net_protocol.workspace = true
+ron.workspace = true
+serde.workspace = true
+sim_core.workspace = true
+
+[lints]
+workspace = true

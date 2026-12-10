@@ -1,0 +1,4 @@
+[toolchain]
+# Host verified at rustc 1.100.1 (stable); Cargo.toml pins MSRV rust-version = "1.97.1".
+channel = "stable"
+components = ["clippy", "rustfmt"]

@@ -1,0 +1,32 @@
+# Fast-compile & fast-link configuration for Chokeprice.
+#
+# Detected host OS & toolchain:
+#   OS: Fedora Linux 45 (x86_64-unknown-linux-gnu)
+#   Toolchain: rustc 1.100.1 (uses Rust's bundled `rust-lld` by default on x86_64-unknown-linux-gnu)
+#   Note: `/usr/bin/ld.lld` and `/usr/bin/mold` were not found on this host, so we keep
+#   Rust's built-in `rust-lld` active without forcing `-fuse-ld=lld` via clang.
+
+[target.x86_64-unknown-linux-gnu]
+# Rust 1.90+ on x86_64-unknown-linux-gnu links with bundled `rust-lld` automatically.
+# If you install `mold` + `clang` locally (`sudo dnf install mold clang`), uncomment below for even faster links:
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+#
+# If you install system `lld` + `clang` (`sudo dnf install lld clang`):
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# --- Fallback configurations for other OSes / architectures ---
+
+# [target.aarch64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]  # or -fuse-ld=mold
+
+# [target.x86_64-apple-darwin]
+# rustflags = ["-C", "split-debuginfo=unpacked"]  # Apple ld64 / zld
+
+# [target.aarch64-apple-darwin]
+# rustflags = ["-C", "split-debuginfo=unpacked"]
+
+# [target.x86_64-pc-windows-msvc]
+# linker = "rust-lld.exe"

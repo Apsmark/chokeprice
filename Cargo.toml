@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sim_core",
+    "crates/net_protocol",
+    "crates/client_bevy",
+    "crates/server_headless",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MPL-2.0"
+repository = "https://github.com/Apsmark/chokeprice"
+publish = false
+
+[workspace.metadata.dev]
+features = ["client_bevy/dev-brp"]
+
+[workspace.dependencies]
+bevy = { version = "0.20.1", default-features = false }
+bevy_brp_extras = "0.24.0"
+bevy_ecs_tilemap = "0.20.0"
+blake3 = "1.8"
+lightyear = { version = "0.31", default-features = false }
+net_protocol = { path = "crates/net_protocol" }
+postcard = { version = "1", features = ["alloc"] }
+rand_chacha = "0.10"
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+sim_core = { path = "crates/sim_core" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+
+[workspace.lints.cargo]
+# Phase 0 stubs declare planned workspace crates ahead of Phase 1 implementation;
+# tighten to "deny" once simulation, protocol, and client logic are wired.
+unused_dependencies = "allow"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

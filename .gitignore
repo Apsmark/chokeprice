@@ -1,0 +1,25 @@
+# Rust & Cargo
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is intentionally tracked for reproducible binary/game builds
+
+# Bevy & tooling
+/logs/
+*.log
+*.jsonl
+*.profraw
+*.profdata
+flamegraph.svg
+
+# OS & editor temp files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
