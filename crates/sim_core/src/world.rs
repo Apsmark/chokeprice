@@ -7,10 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandError, PlayerCommand, SimEvent};
-use crate::economy::{
-    ALLOY_PRICE_MILLI, EXTRACTOR_BASE_RATE_MILLI, EXTRACTOR_BUFFER_CAP_MILLI, ORE_PER_ALLOY,
-    PROCESSOR_BASE_INTAKE_MILLI,
-};
+use crate::economy::{RulesetConfig, RulesetError};
 use crate::mapgen::TerrainGrid;
 use crate::network::compute_networks;
 use crate::profile::{PlanetProfile, ProfileError};
@@ -79,6 +76,7 @@ impl CompanyTreasury {
 struct CanonicalState<'a> {
     tick: Tick,
     profile: &'a PlanetProfile,
+    ruleset: &'a RulesetConfig,
     terrain: &'a TerrainGrid,
     buildings: &'a BTreeMap<TilePos, Building>,
     treasury: &'a CompanyTreasury,
@@ -88,6 +86,7 @@ struct CanonicalState<'a> {
 struct CanonicalStateOwned {
     tick: Tick,
     profile: PlanetProfile,
+    ruleset: RulesetConfig,
     terrain: TerrainGrid,
     buildings: BTreeMap<TilePos, Building>,
     treasury: CompanyTreasury,
@@ -98,6 +97,7 @@ struct CanonicalStateOwned {
 pub enum SnapshotError {
     Postcard(postcard::Error),
     InvalidProfile(ProfileError),
+    InvalidRuleset(RulesetError),
     TerrainDimensionMismatch,
 }
 
@@ -107,6 +107,9 @@ impl fmt::Display for SnapshotError {
             Self::Postcard(err) => write!(f, "failed to decode canonical world bytes: {err}"),
             Self::InvalidProfile(err) => {
                 write!(f, "snapshot contains invalid planet profile: {err}")
+            }
+            Self::InvalidRuleset(err) => {
+                write!(f, "snapshot contains invalid ruleset config: {err}")
             }
             Self::TerrainDimensionMismatch => {
                 write!(
@@ -125,6 +128,7 @@ impl std::error::Error for SnapshotError {}
 pub struct SimWorld {
     tick: Tick,
     profile: PlanetProfile,
+    ruleset: RulesetConfig,
     terrain: TerrainGrid,
     buildings: BTreeMap<TilePos, Building>,
     networks: BTreeMap<TilePos, NetworkId>,
@@ -132,13 +136,19 @@ pub struct SimWorld {
 }
 
 impl SimWorld {
-    /// Spawn a fresh deterministic world from a validated `PlanetProfile`.
+    /// Spawn a fresh deterministic world from a validated `PlanetProfile` using vanilla rules.
     pub fn new(profile: PlanetProfile) -> Self {
+        Self::with_ruleset(profile, RulesetConfig::default())
+    }
+
+    /// Spawn a fresh deterministic world with custom data-driven economy [`RulesetConfig`].
+    pub fn with_ruleset(profile: PlanetProfile, ruleset: RulesetConfig) -> Self {
         let terrain = TerrainGrid::generate(&profile);
         let treasury = CompanyTreasury::new(profile.starting_credits_milli);
         Self {
             tick: Tick(0),
             profile,
+            ruleset,
             terrain,
             buildings: BTreeMap::new(),
             networks: BTreeMap::new(),
@@ -152,6 +162,7 @@ impl SimWorld {
         Self {
             tick: Tick(0),
             profile,
+            ruleset: RulesetConfig::default(),
             terrain,
             buildings: BTreeMap::new(),
             networks: BTreeMap::new(),
@@ -165,6 +176,10 @@ impl SimWorld {
 
     pub const fn profile(&self) -> &PlanetProfile {
         &self.profile
+    }
+
+    pub const fn ruleset(&self) -> &RulesetConfig {
+        &self.ruleset
     }
 
     pub const fn terrain(&self) -> &TerrainGrid {
@@ -215,7 +230,7 @@ impl SimWorld {
                 if kind == BuildingKind::Extractor && terrain.resource_kind().is_none() {
                     return Err(CommandError::NoResourceDeposit { pos, terrain });
                 }
-                let cost_milli = kind.build_cost_milli();
+                let cost_milli = self.ruleset.build_cost_milli(kind);
                 if self.treasury.credits_milli < cost_milli {
                     return Err(CommandError::InsufficientCredits {
                         required_milli: cost_milli,
@@ -242,7 +257,7 @@ impl SimWorld {
                     return Err(CommandError::TileEmpty { pos });
                 };
                 let kind = existing.kind;
-                let refund_milli = kind.demolish_refund_milli();
+                let refund_milli = self.ruleset.demolish_refund_milli(kind);
 
                 // Atomic commit point.
                 self.buildings.remove(&pos);
@@ -270,7 +285,8 @@ impl SimWorld {
 
         let solar = self.profile.solar_efficiency_milli;
         let has_solar = solar > 0;
-        let max_processor_intake = scale_milli(PROCESSOR_BASE_INTAKE_MILLI, solar);
+        let max_processor_intake = scale_milli(self.ruleset.processor_base_intake_milli, solar);
+        let ore_per_alloy = self.ruleset.ore_per_alloy.max(1);
 
         let mut tick_income_milli = 0i64;
         let mut tick_alloy_sold_milli = 0i64;
@@ -321,14 +337,15 @@ impl SimWorld {
                     ResourceKind::SiliconOre => self.profile.silicon_density_milli,
                     ResourceKind::RefinedAlloy => 0,
                 };
-                let extracted = scale_milli_squared(EXTRACTOR_BASE_RATE_MILLI, density, solar);
+                let extracted =
+                    scale_milli_squared(self.ruleset.extractor_base_rate_milli, density, solar);
                 if extracted <= 0 {
                     building.stall = Some(StallReason::NoInput);
                 } else {
                     building.buffer_milli = building
                         .buffer_milli
                         .saturating_add(extracted)
-                        .min(EXTRACTOR_BUFFER_CAP_MILLI);
+                        .min(self.ruleset.extractor_buffer_cap_milli);
                     building.stall = None;
                 }
             }
@@ -373,8 +390,8 @@ impl SimWorld {
 
                 if let Some(proc_building) = self.buildings.get_mut(&pos) {
                     let available_ore = proc_building.buffer_milli.saturating_add(pulled_ore);
-                    let alloy_produced = available_ore / ORE_PER_ALLOY;
-                    let ore_consumed = alloy_produced.saturating_mul(ORE_PER_ALLOY);
+                    let alloy_produced = available_ore / ore_per_alloy;
+                    let ore_consumed = alloy_produced.saturating_mul(ore_per_alloy);
                     proc_building.buffer_milli = available_ore.saturating_sub(ore_consumed);
 
                     if pulled_ore == 0 && alloy_produced == 0 {
@@ -404,7 +421,7 @@ impl SimWorld {
                 let remaining_hubs = hub_count - idx as i64;
                 let sold = (remaining_alloy + remaining_hubs - 1) / remaining_hubs;
                 remaining_alloy = remaining_alloy.saturating_sub(sold);
-                let revenue = scale_milli(sold, ALLOY_PRICE_MILLI);
+                let revenue = scale_milli(sold, self.ruleset.alloy_price_milli);
                 tick_income_milli = tick_income_milli.saturating_add(revenue);
                 tick_alloy_sold_milli = tick_alloy_sold_milli.saturating_add(sold);
                 hub.stall = None;
@@ -421,6 +438,7 @@ impl SimWorld {
         let snapshot = CanonicalState {
             tick: self.tick,
             profile: &self.profile,
+            ruleset: &self.ruleset,
             terrain: &self.terrain,
             buildings: &self.buildings,
             treasury: &self.treasury,
@@ -436,6 +454,10 @@ impl SimWorld {
             .profile
             .validate()
             .map_err(SnapshotError::InvalidProfile)?;
+        state
+            .ruleset
+            .validate()
+            .map_err(SnapshotError::InvalidRuleset)?;
 
         let expected_len = (state.profile.width as usize)
             .checked_mul(state.profile.height as usize)
@@ -456,6 +478,7 @@ impl SimWorld {
         Ok(Self {
             tick: state.tick,
             profile: state.profile,
+            ruleset: state.ruleset,
             terrain: state.terrain,
             buildings: state.buildings,
             networks,
@@ -1104,5 +1127,78 @@ mod tests {
         assert_eq!(restored, world);
         assert_eq!(restored.state_hash(), world.state_hash());
         assert_eq!(restored.tick(), Tick(15));
+    }
+
+    #[test]
+    fn sim_world_with_custom_ruleset_overrides_costs_production_and_state_hash() {
+        // Arrange
+        let profile = test_profile(2_000_000);
+        let vanilla_world = SimWorld::new(profile.clone());
+        let custom_ruleset = RulesetConfig::from_ron_str(
+            r#"
+            (
+                cost_conduit_milli: 1_000,
+                demolish_refund_ratio_milli: 800,
+                alloy_price_milli: 30_000,
+            )
+            "#,
+        )
+        .expect("custom ruleset must parse");
+        let mut custom_world = SimWorld::with_ruleset(profile, custom_ruleset);
+
+        // Act
+        assert_ne!(custom_world.state_hash(), vanilla_world.state_hash());
+        let open_pos = custom_world
+            .terrain()
+            .iter()
+            .find_map(|(pos, t)| (t == Terrain::MarsRegolith).then_some(pos))
+            .expect("open regolith tile");
+
+        let placed = custom_world
+            .apply_command(
+                Tick(0),
+                PlayerId(1),
+                PlayerCommand::PlaceBuilding {
+                    pos: open_pos,
+                    kind: BuildingKind::Conduit,
+                },
+            )
+            .expect("place conduit under custom ruleset");
+        let demolished = custom_world
+            .apply_command(
+                Tick(0),
+                PlayerId(1),
+                PlayerCommand::DemolishBuilding { pos: open_pos },
+            )
+            .expect("demolish conduit under custom ruleset");
+
+        // Assert
+        assert_eq!(
+            placed,
+            SimEvent::BuildingPlaced {
+                tick: Tick(0),
+                player_id: PlayerId(1),
+                pos: open_pos,
+                kind: BuildingKind::Conduit,
+                cost_milli: 1_000,
+            }
+        );
+        assert_eq!(
+            demolished,
+            SimEvent::BuildingDemolished {
+                tick: Tick(0),
+                player_id: PlayerId(1),
+                pos: open_pos,
+                kind: BuildingKind::Conduit,
+                refund_milli: 800,
+            }
+        );
+        assert_eq!(custom_world.treasury().credits_milli, 2_000_000 - 200);
+
+        let bytes = custom_world.canonical_bytes().expect("canonical bytes");
+        let restored =
+            SimWorld::from_canonical_bytes(&bytes).expect("restore custom ruleset world");
+        assert_eq!(restored.ruleset(), &custom_ruleset);
+        assert_eq!(restored.state_hash(), custom_world.state_hash());
     }
 }

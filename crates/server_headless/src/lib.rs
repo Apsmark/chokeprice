@@ -9,16 +9,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 use bevy::prelude::*;
+use lightyear::connection::client::Disconnecting;
+use lightyear::connection::host::HostClient;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use net_protocol::{
     AcceptedCommand, AcceptedCommandBatch, CHECKSUM_INTERVAL_TICKS, CURSOR_SEND_INTERVAL,
     ChecksumReport, ClientCommandRequest, ClientCursorUpdate, ClientHello, CommandRejected,
-    CursorUnreliableChannel, DEV_PRIVATE_KEY, DesyncLogRole, JsonlDesyncLogger, PROTOCOL_ID,
-    PeerCursor, PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel, WorldSnapshot,
-    command_batch_hash, peer_color_for_id, sanitize_peer_name,
+    CursorUnreliableChannel, DEV_PRIVATE_KEY, DesyncLogRole, JoinRejected, JsonlDesyncLogger,
+    PROTOCOL_ID, PeerCursor, PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel,
+    WorldSnapshot, blake3_hex, command_batch_hash, peer_color_for_id, sanitize_peer_name,
 };
-use sim_core::{PlayerCommand, PlayerId, SimWorld, TilePos};
+use sim_core::{PlayerCommand, PlayerId, SimWorld, TilePos, vanilla_mod_set_hash};
 
 /// Authoritative server `SimWorld` wrapper.
 ///
@@ -40,10 +42,30 @@ impl AuthoritativeSimWorld {
     }
 }
 
+/// Authoritative mod-set digest enforced against incoming `ClientHello` handshakes.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerModPolicy {
+    pub required_mod_set_hash: [u8; 32],
+}
+
+impl Default for ServerModPolicy {
+    fn default() -> Self {
+        Self {
+            required_mod_set_hash: vanilla_mod_set_hash(),
+        }
+    }
+}
+
 /// Marker attached to a connected `ClientOf` entity after its initial `WorldSnapshot` is queued.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct WelcomedPeer {
     pub player_id: PlayerId,
+}
+
+/// Marker attached to a `ClientOf` entity rejected during handshake while `JoinRejected` flushes.
+#[derive(Component, Debug, Clone, Copy)]
+struct RejectedPeer {
+    remaining_grace_ticks: u8,
 }
 
 /// Server-tracked metadata for one connected co-op peer.
@@ -183,14 +205,14 @@ impl Plugin for AuthoritativeServerPlugin {
         }
 
         app.init_resource::<ConnectedPeerRegistry>()
+            .init_resource::<ServerModPolicy>()
             .init_resource::<ServerCommandInbox>()
             .init_resource::<CursorBroadcastTimer>()
             .add_systems(
                 PreUpdate,
                 (
                     prune_disconnected_peers,
-                    welcome_new_peers,
-                    drain_client_hello,
+                    handle_client_hello,
                     drain_client_commands,
                     drain_client_cursors,
                     broadcast_roster_if_dirty,
@@ -198,19 +220,32 @@ impl Plugin for AuthoritativeServerPlugin {
                     .chain()
                     .after(MessageSystems::Receive),
             )
-            .add_systems(FixedUpdate, step_authoritative_sim)
+            .add_systems(FixedUpdate, (step_authoritative_sim, evict_rejected_peers))
             .add_systems(Update, broadcast_cursors_throttled);
     }
 }
 
-type ActivePeerFilter = (With<ClientOf>, With<Connected>, Without<Disconnected>);
-type ConnectedPeerFilter = (With<ClientOf>, With<Connected>);
-type UnwelcomedPeerFilter = (
+type ActivePeerFilter = (
     With<ClientOf>,
     With<Connected>,
-    Without<WelcomedPeer>,
     Without<Disconnected>,
+    Without<Disconnecting>,
 );
+type ConnectedPeerFilter = (With<ClientOf>, With<Connected>);
+type ConnectedHelloFilter = (
+    With<ClientOf>,
+    With<Connected>,
+    Without<Disconnected>,
+    Without<Disconnecting>,
+);
+type HelloReceiverItem<'w> = (
+    Entity,
+    &'w mut MessageReceiver<ClientHello>,
+    Option<&'w WelcomedPeer>,
+    Has<RejectedPeer>,
+);
+type EvictRejectedItem<'w> = (Entity, &'w mut RejectedPeer, Has<HostClient>);
+type EvictRejectedFilter = (With<ClientOf>, Without<Disconnecting>);
 
 fn active_welcomed_entities(
     registry: &ConnectedPeerRegistry,
@@ -249,19 +284,75 @@ fn prune_disconnected_peers(
     }
 }
 
-fn welcome_new_peers(
+fn handle_client_hello(
     mut commands: Commands,
-    new_peers_q: Query<Entity, UnwelcomedPeerFilter>,
+    mut receivers_q: Query<HelloReceiverItem<'_>, ConnectedHelloFilter>,
     sim: Res<AuthoritativeSimWorld>,
+    mod_policy: Res<ServerModPolicy>,
     mut registry: ResMut<ConnectedPeerRegistry>,
     mut sender: ServerMultiMessageSender,
 ) {
-    let mut new_entities: Vec<Entity> = new_peers_q.iter().collect();
-    new_entities.sort_unstable();
+    let mut incoming: Vec<(Entity, ClientHello, bool, bool)> = Vec::new();
+    for (entity, mut receiver, welcomed, is_rejected) in &mut receivers_q {
+        for hello in receiver.receive() {
+            incoming.push((entity, hello, welcomed.is_some(), is_rejected));
+        }
+    }
+    incoming.sort_by_key(|(entity, _, _, _)| *entity);
 
-    for entity in new_entities {
+    let mut just_welcomed = BTreeSet::new();
+    let mut just_rejected = BTreeSet::new();
+
+    for (entity, hello, was_welcomed, was_rejected) in incoming {
+        if was_rejected || just_rejected.contains(&entity) {
+            continue;
+        }
+
+        if hello.mod_set_hash != mod_policy.required_mod_set_hash {
+            if !was_welcomed && !just_welcomed.contains(&entity) {
+                let client_hex = blake3_hex(&hello.mod_set_hash);
+                let server_hex = blake3_hex(&mod_policy.required_mod_set_hash);
+                let reason = format!(
+                    "Mod set mismatch (client {}, server {})",
+                    &client_hex[..12],
+                    &server_hex[..12]
+                );
+                let rejection = JoinRejected {
+                    reason: reason.clone(),
+                };
+                if let Err(err) = sender
+                    .send_to_entities::<JoinRejected, ReliableOrderedChannel>(&rejection, [entity])
+                {
+                    error!("Failed to send JoinRejected to {entity:?}: {err}");
+                }
+                warn!("Rejected peer {entity:?}: {reason}");
+                commands.entity(entity).insert(RejectedPeer {
+                    remaining_grace_ticks: 5,
+                });
+                just_rejected.insert(entity);
+            }
+            continue;
+        }
+
+        if was_welcomed || just_welcomed.contains(&entity) {
+            if let Some(&player_id) = registry.by_entity.get(&entity) {
+                let clean = sanitize_peer_name(&hello.name, player_id);
+                if let Some(peer) = registry.peers.get_mut(&player_id)
+                    && peer.name != clean
+                {
+                    info!(
+                        "Peer PlayerId({}) set display name to '{}'",
+                        player_id.0, clean
+                    );
+                    peer.name = clean;
+                    registry.roster_dirty = true;
+                }
+            }
+            continue;
+        }
+
         let player_id = registry.allocate_player_id();
-        let name = sanitize_peer_name("", player_id);
+        let name = sanitize_peer_name(&hello.name, player_id);
         let color_rgb = peer_color_for_id(player_id);
 
         let snapshot = match WorldSnapshot::from_world(player_id, sim.world()) {
@@ -304,29 +395,23 @@ fn welcome_new_peers(
         registry.cursors_dirty = true;
 
         commands.entity(entity).insert(WelcomedPeer { player_id });
+        just_welcomed.insert(entity);
     }
 }
 
-fn drain_client_hello(
-    mut receivers_q: Query<(Entity, &mut MessageReceiver<ClientHello>), ConnectedPeerFilter>,
-    mut registry: ResMut<ConnectedPeerRegistry>,
+fn evict_rejected_peers(
+    mut commands: Commands,
+    mut rejected_q: Query<EvictRejectedItem<'_>, EvictRejectedFilter>,
 ) {
-    for (entity, mut receiver) in &mut receivers_q {
-        for hello in receiver.receive() {
-            let Some(&player_id) = registry.by_entity.get(&entity) else {
-                continue;
-            };
-            let clean = sanitize_peer_name(&hello.name, player_id);
-            if let Some(peer) = registry.peers.get_mut(&player_id)
-                && peer.name != clean
-            {
-                info!(
-                    "Peer PlayerId({}) set display name to '{}'",
-                    player_id.0, clean
-                );
-                peer.name = clean;
-                registry.roster_dirty = true;
+    for (entity, mut rejected, is_host_client) in &mut rejected_q {
+        if rejected.remaining_grace_ticks == 0 {
+            if is_host_client {
+                commands.trigger(Disconnect { entity });
+            } else {
+                commands.entity(entity).insert(Disconnecting);
             }
+        } else {
+            rejected.remaining_grace_ticks = rejected.remaining_grace_ticks.saturating_sub(1);
         }
     }
 }

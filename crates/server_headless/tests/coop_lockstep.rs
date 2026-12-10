@@ -21,17 +21,20 @@ use lightyear::prelude::*;
 use net_protocol::{
     AcceptedCommand, AcceptedCommandBatch, ChecksumReport, ClientCommandRequest,
     ClientCursorUpdate, ClientHello, CommandRejected, CursorUnreliableChannel, DEV_PRIVATE_KEY,
-    DesyncLogRole, JsonlDesyncLogger, PROTOCOL_ID, PeerCursorBatch, PeerDescriptor, PeerRoster,
-    ProtocolPlugin, ReliableOrderedChannel, WorldSnapshot, command_batch_hash,
+    DesyncLogRole, JoinRejected, JsonlDesyncLogger, PROTOCOL_ID, PeerCursorBatch, PeerDescriptor,
+    PeerRoster, ProtocolPlugin, ReliableOrderedChannel, WorldSnapshot, command_batch_hash,
     lightyear_tick_duration,
 };
-use server_headless::{AuthoritativeServerPlugin, AuthoritativeSimWorld, spawn_netcode_udp_server};
+use server_headless::{
+    AuthoritativeServerPlugin, AuthoritativeSimWorld, ConnectedPeerRegistry,
+    spawn_netcode_udp_server,
+};
 use sim_core::economy::{
     COST_CONDUIT_MILLI, COST_EXPORT_HUB_MILLI, COST_EXTRACTOR_MILLI, COST_PROCESSOR_MILLI,
 };
 use sim_core::{
     BuildingKind, CommandError, PlanetProfile, PlayerCommand, PlayerId, SimWorld, Terrain, Tick,
-    TilePos,
+    TilePos, vanilla_mod_set_hash,
 };
 
 fn mars_profile_path() -> PathBuf {
@@ -88,11 +91,14 @@ fn find_test_sites(world: &SimWorld) -> ([TilePos; 4], TilePos) {
 #[derive(Resource)]
 struct TestClientState {
     name: String,
+    mod_set_hash: [u8; 32],
     player_id: Option<PlayerId>,
     world: Option<SimWorld>,
     peers: Vec<PeerDescriptor>,
     peer_cursors: BTreeMap<PlayerId, TilePos>,
     rejected: Vec<CommandRejected>,
+    join_rejected: Vec<JoinRejected>,
+    disconnected: bool,
     checksum_results: Vec<(Tick, bool)>,
     pending_batches: BTreeMap<Tick, Vec<AcceptedCommand>>,
     pending_checksums: BTreeMap<Tick, [u8; 32]>,
@@ -105,13 +111,24 @@ struct TestClientState {
 
 impl TestClientState {
     fn new(name: impl Into<String>, log_on_client_replay: bool) -> Self {
+        Self::with_mod_hash(name, vanilla_mod_set_hash(), log_on_client_replay)
+    }
+
+    fn with_mod_hash(
+        name: impl Into<String>,
+        mod_set_hash: [u8; 32],
+        log_on_client_replay: bool,
+    ) -> Self {
         Self {
             name: name.into(),
+            mod_set_hash,
             player_id: None,
             world: None,
             peers: Vec::new(),
             peer_cursors: BTreeMap::new(),
             rejected: Vec::new(),
+            join_rejected: Vec::new(),
+            disconnected: false,
             checksum_results: Vec::new(),
             pending_batches: BTreeMap::new(),
             pending_checksums: BTreeMap::new(),
@@ -131,6 +148,8 @@ impl Plugin for TestClientPlugin {
         app.add_systems(
             PreUpdate,
             (
+                client_track_disconnected,
+                client_recv_join_rejected,
                 client_recv_snapshot,
                 client_recv_roster,
                 client_recv_batches,
@@ -152,6 +171,32 @@ impl Plugin for TestClientPlugin {
     }
 }
 
+fn client_track_disconnected(
+    disconnected_q: Query<(), (With<Client>, With<Disconnected>)>,
+    connected_q: Query<(), (With<Client>, With<Connected>)>,
+    mut state: ResMut<TestClientState>,
+) {
+    if state.hello_sent && connected_q.is_empty() && !disconnected_q.is_empty() {
+        state.disconnected = true;
+    }
+}
+
+type ConnectedClientFilter = (With<Client>, With<Connected>);
+type JoinRejectedReceiverItem<'w> = (Entity, &'w mut MessageReceiver<JoinRejected>);
+
+fn client_recv_join_rejected(
+    mut commands: Commands,
+    mut q: Query<JoinRejectedReceiverItem<'_>, ConnectedClientFilter>,
+    mut state: ResMut<TestClientState>,
+) {
+    for (entity, mut receiver) in &mut q {
+        for rejected in receiver.receive() {
+            state.join_rejected.push(rejected);
+            commands.trigger(Disconnect { entity });
+        }
+    }
+}
+
 fn client_send_hello(
     mut q: Query<&mut MessageSender<ClientHello>, (With<Client>, With<Connected>)>,
     mut state: ResMut<TestClientState>,
@@ -162,6 +207,7 @@ fn client_send_hello(
     if let Ok(mut sender) = q.single_mut() {
         sender.send::<ReliableOrderedChannel>(ClientHello {
             name: state.name.clone(),
+            mod_set_hash: state.mod_set_hash,
         });
         state.hello_sent = true;
     }
@@ -394,6 +440,22 @@ fn spawn_headless_udp_client_app(
     name: &str,
     jsonl_path: Option<PathBuf>,
 ) -> App {
+    spawn_headless_udp_client_app_with_mods(
+        server_addr,
+        client_id,
+        name,
+        vanilla_mod_set_hash(),
+        jsonl_path,
+    )
+}
+
+fn spawn_headless_udp_client_app_with_mods(
+    server_addr: SocketAddr,
+    client_id: u64,
+    name: &str,
+    mod_set_hash: [u8; 32],
+    jsonl_path: Option<PathBuf>,
+) -> App {
     let mut app = App::new();
     let logger = match jsonl_path {
         Some(path) => JsonlDesyncLogger::to_file(DesyncLogRole::Client, name, path)
@@ -411,7 +473,7 @@ fn spawn_headless_udp_client_app(
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
         20,
     )))
-    .insert_resource(TestClientState::new(name, true))
+    .insert_resource(TestClientState::with_mod_hash(name, mod_set_hash, true))
     .insert_resource(logger)
     .add_systems(Startup, move |mut commands: Commands| {
         let auth = Authentication::Manual {
@@ -855,4 +917,64 @@ fn host_client_and_remote_udp_client_maintain_lockstep() {
         auth.state_hash(),
         sr.world.as_ref().expect("remote").state_hash()
     );
+}
+
+#[test]
+fn mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot() {
+    let profile = PlanetProfile::load_from_path(mars_profile_path()).expect("load mars_prototype");
+    let mut server = spawn_headless_server_app(profile, None);
+    let server_addr = server_bound_addr(&mut server);
+
+    let mut c_good = spawn_headless_udp_client_app(server_addr, 701, "GoodPeer", None);
+    let mut c_bad =
+        spawn_headless_udp_client_app_with_mods(server_addr, 702, "BadModPeer", [0xAB; 32], None);
+
+    {
+        let mut apps = [&mut server, &mut c_good, &mut c_bad];
+        wait_until(&mut apps, Duration::from_secs(5), |views| {
+            let s_good = views[1].world().resource::<TestClientState>();
+            let s_bad = views[2].world().resource::<TestClientState>();
+            s_good.world.is_some()
+                && s_good.peers.len() == 1
+                && !s_bad.join_rejected.is_empty()
+                && s_bad.disconnected
+        });
+    }
+
+    let s_bad = c_bad.world().resource::<TestClientState>();
+    assert_eq!(s_bad.join_rejected.len(), 1);
+    assert!(
+        s_bad.join_rejected[0].reason.contains("Mod set mismatch"),
+        "unexpected rejection reason: {}",
+        s_bad.join_rejected[0].reason
+    );
+    assert!(s_bad.world.is_none());
+    assert!(s_bad.player_id.is_none());
+    assert!(s_bad.peers.is_empty());
+
+    let registry = server.world().resource::<ConnectedPeerRegistry>();
+    assert_eq!(registry.len(), 1);
+
+    // Advance enough ticks for server eviction grace timer to clean up any remaining ClientOf.
+    let target_tick = server
+        .world()
+        .resource::<AuthoritativeSimWorld>()
+        .world()
+        .tick()
+        .0
+        + 10;
+    {
+        let mut apps = [&mut server, &mut c_good];
+        wait_until(&mut apps, Duration::from_secs(5), |views| {
+            let sw = views[0].world().resource::<AuthoritativeSimWorld>().world();
+            let s_good = views[1].world().resource::<TestClientState>();
+            sw.tick().0 >= target_tick
+                && s_good.world.as_ref().is_some_and(|w| w.tick() == sw.tick())
+        });
+    }
+
+    let mut active_clients = server
+        .world_mut()
+        .query_filtered::<Entity, (With<ClientOf>, With<Connected>)>();
+    assert_eq!(active_clients.iter(server.world()).count(), 1);
 }

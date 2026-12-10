@@ -8,10 +8,17 @@ use lightyear::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_core::{CommandError, PlayerCommand, PlayerId, SimWorld, SnapshotError, Tick, TilePos};
 
-/// Client -> Server greeting announcing the player's display name on connect.
+/// Client -> Server greeting announcing the player's display name and active mod-set hash on connect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub name: String,
+    pub mod_set_hash: [u8; 32],
+}
+
+/// Targeted Server -> Client handshake rejection sent on [`crate::ReliableOrderedChannel`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRejected {
+    pub reason: String,
 }
 
 /// Client -> Server construction or demolition request sent on [`crate::ReliableOrderedChannel`].
@@ -165,6 +172,8 @@ pub(crate) fn register_messages(app: &mut App) {
 
     // Server -> Client messages (WorldSnapshot registered first so join payload precedes tick batches).
     app.register_message::<WorldSnapshot>()
+        .add_direction(NetworkDirection::ServerToClient);
+    app.register_message::<JoinRejected>()
         .add_direction(NetworkDirection::ServerToClient);
     app.register_message::<PeerRoster>()
         .add_direction(NetworkDirection::ServerToClient);

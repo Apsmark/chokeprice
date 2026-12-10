@@ -21,8 +21,8 @@ pub use debug_jsonl::{
 };
 pub use messages::{
     AcceptedCommand, AcceptedCommandBatch, ChecksumReport, ClientCommandRequest,
-    ClientCursorUpdate, ClientHello, CommandRejected, PeerCursor, PeerCursorBatch, PeerDescriptor,
-    PeerRoster, SnapshotRestoreError, WorldSnapshot, command_batch_hash,
+    ClientCursorUpdate, ClientHello, CommandRejected, JoinRejected, PeerCursor, PeerCursorBatch,
+    PeerDescriptor, PeerRoster, SnapshotRestoreError, WorldSnapshot, command_batch_hash,
 };
 
 /// Shared Netcode protocol identifier for Chokeprice Session 4.
@@ -125,10 +125,31 @@ mod tests {
         assert!(app.is_message_registered::<ClientCommandRequest>());
         assert!(app.is_message_registered::<ClientCursorUpdate>());
         assert!(app.is_message_registered::<WorldSnapshot>());
+        assert!(app.is_message_registered::<JoinRejected>());
         assert!(app.is_message_registered::<PeerRoster>());
         assert!(app.is_message_registered::<AcceptedCommandBatch>());
         assert!(app.is_message_registered::<CommandRejected>());
         assert!(app.is_message_registered::<ChecksumReport>());
         assert!(app.is_message_registered::<PeerCursorBatch>());
+    }
+
+    #[test]
+    fn client_hello_and_join_rejected_postcard_round_trip() {
+        let hello = ClientHello {
+            name: "Operator".to_owned(),
+            mod_set_hash: *blake3::hash(b"modset").as_bytes(),
+        };
+        let hello_bytes = postcard::to_allocvec(&hello).expect("serialize ClientHello");
+        let decoded_hello: ClientHello =
+            postcard::from_bytes(&hello_bytes).expect("deserialize ClientHello");
+        assert_eq!(decoded_hello, hello);
+
+        let rejected = JoinRejected {
+            reason: "Mod set mismatch".to_owned(),
+        };
+        let rejected_bytes = postcard::to_allocvec(&rejected).expect("serialize JoinRejected");
+        let decoded_rejected: JoinRejected =
+            postcard::from_bytes(&rejected_bytes).expect("deserialize JoinRejected");
+        assert_eq!(decoded_rejected, rejected);
     }
 }

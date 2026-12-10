@@ -10,11 +10,12 @@ use lightyear::prelude::*;
 use net_protocol::{
     AcceptedCommand, AcceptedCommandBatch, CURSOR_SEND_INTERVAL, ChecksumReport,
     ClientCommandRequest, ClientCursorUpdate, ClientHello, CommandRejected,
-    CursorUnreliableChannel, DEV_PRIVATE_KEY, JsonlDesyncLogger, PROTOCOL_ID, PeerCursorBatch,
-    PeerDescriptor, PeerRoster, ReliableOrderedChannel, WorldSnapshot, command_batch_hash,
+    CursorUnreliableChannel, DEV_PRIVATE_KEY, JoinRejected, JsonlDesyncLogger, PROTOCOL_ID,
+    PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel, WorldSnapshot,
+    command_batch_hash,
 };
 use server_headless::{AuthoritativeServerPlugin, AuthoritativeSimWorld, spawn_netcode_udp_server};
-use sim_core::{CommandError, PlayerId, SimWorld, Tick, TilePos};
+use sim_core::{CommandError, PlayerId, SimWorld, Tick, TilePos, vanilla_mod_set_hash};
 
 use crate::cli::LaunchMode;
 use crate::input::InputSystems;
@@ -78,11 +79,13 @@ pub struct NetSessionState {
     pub mode: SessionMode,
     pub local_player_id: Option<PlayerId>,
     pub local_name: String,
+    pub local_mod_set_hash: [u8; 32],
     pub peers: Vec<PeerDescriptor>,
     pub peer_cursors: BTreeMap<PlayerId, TilePos>,
     pub sync_status: SyncStatus,
     pub has_snapshot: bool,
     pub last_rejected_error: Option<CommandError>,
+    pub last_join_rejection: Option<String>,
     next_client_seq: u32,
     pending_batches: BTreeMap<Tick, Vec<AcceptedCommand>>,
     pending_checksums: BTreeMap<Tick, [u8; 32]>,
@@ -103,11 +106,13 @@ impl NetSessionState {
             mode,
             local_player_id: None,
             local_name,
+            local_mod_set_hash: vanilla_mod_set_hash(),
             peers: Vec::new(),
             peer_cursors: BTreeMap::new(),
             sync_status,
             has_snapshot: false,
             last_rejected_error: None,
+            last_join_rejection: None,
             next_client_seq: 1,
             pending_batches: BTreeMap::new(),
             pending_checksums: BTreeMap::new(),
@@ -157,6 +162,7 @@ impl Plugin for ClientNetPlugin {
                 PreUpdate,
                 (
                     handle_connection_state,
+                    recv_join_rejected,
                     recv_world_snapshots,
                     recv_peer_roster,
                     recv_accepted_batches,
@@ -261,8 +267,29 @@ fn handle_connection_state(
         session.pending_checksums.clear();
         session.last_sent_cursor = None;
         session.sync_status = SyncStatus::Connecting;
-        if let Some(disc) = disconnected_q.iter().next() {
+        if let Some(reason) = &session.last_join_rejection {
+            toast.show(format!("Join rejected: {reason}"));
+        } else if let Some(disc) = disconnected_q.iter().next() {
             toast.show(format!("Disconnected: {}", disc.reason));
+        }
+    }
+}
+
+type ConnectedClientFilter = (With<Client>, With<Connected>);
+type JoinRejectedReceiverItem<'w> = (Entity, &'w mut MessageReceiver<JoinRejected>);
+
+fn recv_join_rejected(
+    mut commands: Commands,
+    mut receivers_q: Query<JoinRejectedReceiverItem<'_>, ConnectedClientFilter>,
+    mut session: ResMut<NetSessionState>,
+    mut toast: ResMut<HudToast>,
+) {
+    for (entity, mut receiver) in &mut receivers_q {
+        for rejected in receiver.receive() {
+            error!("Server rejected join: {}", rejected.reason);
+            session.last_join_rejection = Some(rejected.reason.clone());
+            toast.show(format!("Join rejected: {}", rejected.reason));
+            commands.trigger(Disconnect { entity });
         }
     }
 }
@@ -281,6 +308,7 @@ fn send_client_hello(
 
     sender.send::<ReliableOrderedChannel>(ClientHello {
         name: session.local_name.clone(),
+        mod_set_hash: session.local_mod_set_hash,
     });
     session.hello_sent = true;
 }
@@ -358,6 +386,7 @@ fn recv_world_snapshots(
                     sim.replace_from_snapshot(restored);
                     session.local_player_id = Some(snapshot.assigned_player_id);
                     session.has_snapshot = true;
+                    session.last_join_rejection = None;
                     session.sync_status = SyncStatus::SyncOk {
                         last_verified_tick: snap_tick,
                     };

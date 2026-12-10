@@ -23,10 +23,10 @@
 
 | Epic ID | Domain | Scope | Stories / NFRs | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles and ASCII isometric atlas pipeline | `HU-FND-010` – `HU-FND-020` | `Implemented & Verified` |
-| **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, canonical hashing | `HU-SIM-010` – `HU-SIM-060` | `Implemented & Verified` |
+| **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles, ASCII isometric atlas pipeline, mod manifests | `HU-FND-010` – `HU-FND-030` | `Implemented & Verified` |
+| **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, rulesets, `.cpsave` | `HU-SIM-010` – `HU-SIM-080` | `Implemented & Verified` |
 | **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher | `HU-VIS-010` – `HU-VIS-050` | `Implemented & Verified` |
-| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, peer cursors, JSONL | `HU-NET-010` – `HU-NET-050` | `Implemented & Verified` |
+| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake | `HU-NET-010` – `HU-NET-060` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
 ---
@@ -55,6 +55,18 @@
     **When** the client loads `assets/glyphs/chokeprice_iso_atlas.png` (`512x64` px, `8x2` grid of `64x32` px tiles),  
     **Then** indices `0..=15` map deterministically to terrain (`TILE_MARS_REGOLITH`..`TILE_GEOTHERMAL_VENT`), highlights (`TILE_CLAIMED_BORDER`..`TILE_INVALID_HIGHLIGHT`), and ASCII glyphs (`#`, `=`, `^`, `$`, `!`, `@`, `*`, `?`).
 * **Traceability:** `tools/gen_atlas.py`, `crates/client_bevy/src/atlas.rs` (`ATLAS_ASSET_PATH`, `TILE_*` constants).
+
+#### `HU-FND-030` — Declarative Mod Manifests & Deterministic Mod-Set Hashing
+* **Epic:** `EP-FND` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player or mod author, **I want** mod manifests (`id`, `name`, `version`, `author`, `description`, `min_game_version`, `dependencies`) validated in pure Rust and summarized into an order-independent `blake3` `mod_set_hash`, **so that** saves and multiplayer peers verify exact mod parity deterministically.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** valid `mod.ron` text with required `id`, `name`, `version` and optional metadata,  
+    **When** `ModManifest::from_ron_str` and `ModManifest::validate` execute,  
+    **Then** valid manifests parse cleanly, while blank names, malformed IDs, invalid `MAJOR.MINOR.PATCH` semver strings, self-dependencies, or duplicate dependencies return `Err(ModManifestError)`.
+  * **Given** a set of `ModStamp` entries in any order,  
+    **When** `compute_mod_set_hash(&mods)` runs,  
+    **Then** it sorts entries canonically and produces a deterministic 32-byte `blake3` digest (and `vanilla_mod_set_hash()` for `&[]`).
+* **Traceability:** `crates/sim_core/src/mods.rs` (`ModManifest`, `ModStamp`, `ModManifestError`, `compute_mod_set_hash`, `vanilla_mod_set_hash`), tests `valid_manifest_ron_parses_with_optional_defaults`, `rejects_invalid_id_blank_name_bad_semver_self_and_duplicate_dependencies`, `compute_mod_set_hash_is_order_independent`, `compute_mod_set_hash_changes_when_id_version_or_content_hash_differs`, `vanilla_mod_set_hash_is_deterministic_and_distinct_from_non_empty_set`.
 
 ---
 
@@ -139,6 +151,33 @@
     **When** `SimWorld::from_canonical_bytes(&bytes)` decodes them,  
     **Then** it validates `PlanetProfile`, verifies `terrain.len() == width * height`, recomputes `networks`, and produces an identical `state_hash()`.
 * **Traceability:** `crates/sim_core/src/world.rs` (`SimWorld::canonical_bytes`, `from_canonical_bytes`, `state_hash`, `SnapshotError`), test `state_hash_matches_canonical_postcard_bytes_and_changes_on_mutation`.
+
+#### `HU-SIM-070` — Versioned Binary `.cpsave` Envelope, Header Peek & Hash-Verified Load
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** solo or co-op player, **I want** simulations saved and loaded via a versioned binary `.cpsave` envelope (`CPSV`, version `1`, postcard `SaveHeader`, canonical `SimWorld` payload) with caller-supplied timestamps and `blake3` verification, **so that** save browsers can peek metadata quickly without loading the world and corrupted saves are rejected cleanly.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a `SimWorld`, `save_name`, caller-supplied `saved_unix_secs: u64`, and `active_mods: &[ModStamp]`,  
+    **When** `encode_save` runs,  
+    **Then** it emits `[b"CPSV", 1u32.to_le_bytes(), header_len_le, postcard(SaveHeader), world.canonical_bytes()]` without calling any wall-clock API inside `sim_core`.
+  * **Given** encoded `.cpsave` bytes,  
+    **When** `peek_header(bytes)` runs,  
+    **Then** it validates magic, version, and bounded header length and returns `SaveHeader` without deserializing the `SimWorld` payload.
+  * **Given** valid or tampered `.cpsave` bytes,  
+    **When** `decode_save(bytes)` runs,  
+    **Then** valid saves restore an identical `SimWorld` with matching `state_hash`, while invalid magic, unsupported version, truncated frames, payload corruption, or `state_hash` mismatch return `Err(SaveError)`.
+* **Traceability:** `crates/sim_core/src/save.rs` (`SaveHeader`, `SaveError`, `encode_save`, `peek_header`, `decode_save`), tests `encode_and_decode_round_trip_preserves_world_and_post_load_determinism`, `peek_header_decodes_metadata_without_touching_world_payload`, `rejects_invalid_magic_future_version_zero_version_and_truncated_bytes`, `decode_save_rejects_payload_bitflip_and_state_hash_mismatch`.
+
+#### `HU-SIM-080` — Data-Driven Fixed-Point `RulesetConfig` Economy Overrides
+* **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** mod author or balance designer, **I want** building costs, demolition refund ratios, extraction rates, buffer caps, smelting ratios, and export prices parameterized by a RON-deserializable `RulesetConfig` embedded in `SimWorld`, **so that** mods can override economy tuning deterministically without breaking vanilla defaults.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `RulesetConfig::default()` or a partial RON override using `#[serde(default)]`,  
+    **When** `RulesetConfig::from_ron_str` and `validate()` execute,  
+    **Then** unspecified fields retain exact vanilla `COST_*` / rate constants while invalid values (negative costs/rates, refund ratio outside `0..=1_000`, `ore_per_alloy < 1`) return `Err(RulesetError)`.
+  * **Given** `SimWorld::with_ruleset(profile, ruleset)`,  
+    **When** commands are applied, ticks step, and `canonical_bytes()` / `state_hash()` run,  
+    **Then** the custom ruleset governs costs, refunds, throughput, and state hashes, while `SimWorld::new(profile)` remains bit-identical to vanilla defaults.
+* **Traceability:** `crates/sim_core/src/economy.rs` (`RulesetConfig`, `RulesetError`), `crates/sim_core/src/world.rs` (`SimWorld::with_ruleset`, `SimWorld::ruleset`), tests `default_ruleset_matches_vanilla_constants_and_refunds`, `partial_ron_override_merges_with_vanilla_defaults`, `validate_rejects_zero_ore_per_alloy_negative_values_and_excess_refund_ratio`, `sim_world_with_custom_ruleset_overrides_costs_production_and_state_hash`.
 
 ---
 
@@ -274,6 +313,18 @@
     **Then** `JsonlDesyncLogger::record` writes one valid JSON line containing `tick`, `role` (`"host"`, `"client"`, or `"headless_server"`), `peer_id`, `command_hash`, and `state_hash`.
 * **Traceability:** `crates/net_protocol/src/debug_jsonl.rs` (`JsonlDesyncLogger`, `DesyncLogEntry`, `DesyncLogRole`), `crates/server_headless/src/lib.rs` (`step_authoritative_sim`), `crates/client_bevy/src/net.rs` (`recv_checksum_reports`, `verify_current_tick_checksum`), tests `jsonl_logger_writes_valid_single_line_records`, `host_client_and_remote_udp_client_maintain_lockstep`.
 
+#### `HU-NET-060` — `ClientHello` Mod-Set Hash Handshake & `JoinRejected` Enforcement
+* **Epic:** `EP-NET` | **Crate:** `net_protocol`, `server_headless`, `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** multiplayer host, **I want** joining clients to advertise their `mod_set_hash` in `ClientHello` and receive a targeted `JoinRejected { reason }` on `ReliableOrderedChannel` when mismatched, **so that** incompatible mod sets fail cleanly before entering simulation lockstep.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `ProtocolPlugin` finalized,  
+    **When** client and server register protocol messages,  
+    **Then** `ClientHello` carries `mod_set_hash: [u8; 32]` (`ClientToServer`) and `JoinRejected { reason: String }` is registered (`ServerToClient`) on `ReliableOrderedChannel`.
+  * **Given** a client sends `ClientHello` whose `mod_set_hash` mismatches `ServerModPolicy::required_mod_set_hash`,  
+    **When** `AuthoritativeServerPlugin` processes the handshake,  
+    **Then** the server sends `JoinRejected { reason }` over `ReliableOrderedChannel`, refuses `WorldSnapshot`, `PlayerId` allocation, and commands, and disconnects the rejected peer cleanly after packet flush.
+* **Traceability:** `crates/net_protocol/src/messages.rs` (`ClientHello`, `JoinRejected`), `crates/server_headless/src/lib.rs` (`ServerModPolicy`, `handle_client_hello`, `evict_rejected_peers`), `crates/client_bevy/src/net.rs` (`recv_join_rejected`), tests `protocol_plugin_registers_messages_and_channels`, `client_hello_and_join_rejected_postcard_round_trip`, `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot`.
+
 ---
 
 ### Epic `EP-DEV`: Developer Observability & Non-Functional Requirements (`NFR-*`)
@@ -315,12 +366,15 @@
 | :--- | :--- | :--- | :--- |
 | **`HU-FND-010`** | Declarative RON Planet Profiles | `sim_core/src/profile.rs`, `assets/planets/mars_prototype.ron` | `profile::tests::mars_prototype_ron_parses_cleanly` |
 | **`HU-FND-020`** | Isometric ASCII Tile Atlas & Indices | `tools/gen_atlas.py`, `client_bevy/src/atlas.rs` | `atlas.rs` constants & `brp-visual-smoke` |
+| **`HU-FND-030`** | Mod Manifests & Mod-Set Hashing | `sim_core/src/mods.rs` (`ModManifest`, `compute_mod_set_hash`) | `mods::tests::compute_mod_set_hash_is_order_independent` |
 | **`HU-SIM-010`** | Seeded Procedural Planet Terrain | `sim_core/src/mapgen.rs` (`TerrainGrid::generate`) | `mapgen::tests::same_seed_produces_bit_identical_terrain` |
 | **`HU-SIM-020`** | Atomic Place & Demolish Commands | `sim_core/src/command.rs`, `world.rs::apply_command` | `world::tests::rejects_invalid_commands_without_mutating_state_hash` |
 | **`HU-SIM-030`** | 4-Connected Network Partitioning | `sim_core/src/network.rs` (`compute_networks`) | `network::tests::disjoint_components_merge_when_bridged_by_conduit` |
 | **`HU-SIM-040`** | 10 Hz Production & Treasury Economy | `sim_core/src/world.rs::step`, `economy.rs` | `world::tests::connected_chain_extracts_smelts_exports_and_tracks_rolling_rate` |
 | **`HU-SIM-050`** | Per-Building Stall Diagnostics | `sim_core/src/types.rs` (`StallReason`), `world.rs::step` | `world::tests::stall_reasons_for_unlinked_and_starved_buildings` |
 | **`HU-SIM-060`** | Canonical Snapshot & Blake3 Hash | `sim_core/src/world.rs` (`canonical_bytes`, `state_hash`) | `world::tests::state_hash_matches_canonical_postcard_bytes_and_changes_on_mutation` |
+| **`HU-SIM-070`** | Binary `.cpsave` Envelope & Load | `sim_core/src/save.rs` (`encode_save`, `peek_header`, `decode_save`) | `save::tests::encode_and_decode_round_trip_preserves_world_and_post_load_determinism` |
+| **`HU-SIM-080`** | Fixed-Point `RulesetConfig` Overrides | `sim_core/src/economy.rs`, `world.rs::with_ruleset` | `world::tests::sim_world_with_custom_ruleset_overrides_costs_production_and_state_hash` |
 | **`HU-VIS-010`** | 3-Layer Isometric Diamond Tilemap | `client_bevy/src/map.rs`, `client_bevy/src/sim.rs` | `map::tests::isometric_diamond_picking_round_trips_every_tile` |
 | **`HU-VIS-020`** | Smooth Orthographic Camera Controls | `client_bevy/src/camera.rs` (`CameraControlsPlugin`) | `camera.rs` + `brp-visual-smoke` |
 | **`HU-VIS-030`** | Hotkeys `1`–`4` & Conduit Drag-Paint | `client_bevy/src/input.rs` (`orthogonal_path_steps`) | `input::tests::orthogonal_drag_path_is_four_connected_without_gaps` |
@@ -331,9 +385,9 @@
 | **`HU-NET-030`** | Initial & Late-Join Snapshot Sync | `server_headless/src/lib.rs`, `client_bevy/src/net.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-040`** | 15 Hz Peer `@` Cursors & `[Name]` Tags | `net_protocol`, `server_headless`, `client_bevy/src/map.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-050`** | 50-Tick Checksums & JSONL Logging | `net_protocol/src/debug_jsonl.rs`, `server_headless`, `net.rs` | `debug_jsonl::tests::jsonl_logger_writes_valid_single_line_records`, `coop_lockstep` |
+| **`HU-NET-060`** | `ClientHello` Mod Hash & `JoinRejected` | `net_protocol/src/messages.rs`, `server_headless`, `client_bevy/src/net.rs` | `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot` |
 | **`HU-DEV-010`** | Feature-Gated `dev-brp` Smoke Check | `client_bevy/src/main.rs`, `brp-visual-smoke/SKILL.md` | `cargo check -p client_bevy --features dev-brp` |
 | **`NFR-DET-010`** | Cross-Platform Determinism | `crates/sim_core`, `crates/net_protocol` | `sim-determinism-gate`, `sim_core/tests/parity.rs` |
 | **`NFR-REL-010`** | Crate Isolation & Read-Only Mirror | `Cargo.toml`, `client_bevy/src/sim.rs` | `cargo check --workspace` |
 | **`NFR-SEC-010`** | Memory Safety & Panic-Free Code | `Cargo.toml` (`[workspace.lints]`) | `cargo clippy --workspace --all-targets -- -D warnings` |
 | **`NFR-LEG-010`** | Three-Layer Legal & Trademark Hygiene | `LICENSE`, `assets/LICENSE-ASSETS`, `TRADEMARKS.md` | SPDX header audit across all `.rs` and `.py` files |
-```[cite: 1]
