@@ -3,8 +3,23 @@
 //!
 //! Intentionally contains zero rendering or networking dependencies.
 
-/// Fixed-point scale factor (`1_000 == 1.000` milli-unit).
-pub const MILLI_UNIT: i64 = 1_000;
+pub mod command;
+pub mod economy;
+pub mod mapgen;
+pub mod network;
+pub mod profile;
+pub mod types;
+pub mod world;
+
+pub use command::{CommandError, PlayerCommand, SimEvent};
+pub use mapgen::TerrainGrid;
+pub use network::compute_networks;
+pub use profile::{PlanetProfile, ProfileError};
+pub use types::{
+    Building, BuildingKind, MILLI_UNIT, NetworkId, PlayerId, ResourceKind, StallReason,
+    TICKS_PER_SECOND, Terrain, Tick, TilePos,
+};
+pub use world::{CompanyTreasury, SimWorld};
 
 #[cfg(test)]
 mod tests {

@@ -7704,6 +7704,7 @@ name = "sim_core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "postcard",
  "rand_chacha 0.10.0",
  "ron",
  "serde",

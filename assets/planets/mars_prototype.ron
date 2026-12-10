@@ -1,0 +1,11 @@
+(
+    id: "mars_prototype",
+    name: "Mars Prototype",
+    seed: 3288334337,
+    width: 64,
+    height: 64,
+    iron_density_milli: 1000,
+    silicon_density_milli: 800,
+    solar_efficiency_milli: 900,
+    starting_credits_milli: 2000000,
+)

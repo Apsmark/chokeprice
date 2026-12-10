@@ -5,8 +5,8 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::prelude::*;
 use bevy_ecs_tilemap::prelude::TilePos;
 
-use crate::map::tile_center_world;
-use crate::terrain::{CENTER_TILE_X, CENTER_TILE_Y};
+use crate::map::{map_size_from_world, tile_center_world};
+use crate::sim::LocalSimWorld;
 
 /// Startup orthographic zoom scale (`1.0` maps 64x32 tiles 1:1 to screen pixels).
 pub const DEFAULT_ZOOM_SCALE: f32 = 1.0;
@@ -57,11 +57,13 @@ impl Plugin for CameraControlsPlugin {
     }
 }
 
-fn spawn_camera(mut commands: Commands) {
-    let start_pos = tile_center_world(TilePos {
-        x: CENTER_TILE_X,
-        y: CENTER_TILE_Y,
-    });
+fn spawn_camera(mut commands: Commands, sim: Res<LocalSimWorld>) {
+    let size = map_size_from_world(&sim);
+    let start_tile = TilePos {
+        x: size.x / 2,
+        y: size.y / 2,
+    };
+    let start_pos = tile_center_world(start_tile, size);
 
     commands.spawn((
         Name::new("MainCamera"),
