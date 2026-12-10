@@ -25,6 +25,10 @@ struct ConduitDragState {
     last_tile: Option<SimTilePos>,
 }
 
+/// System set containing all player construction input systems.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputSystems;
+
 /// Plugin translating keyboard/mouse input into typed `PlayerCommand` entries.
 pub struct InputPlugin;
 
@@ -36,6 +40,7 @@ impl Plugin for InputPlugin {
                 Update,
                 (handle_tool_hotkeys, handle_build_mouse_input)
                     .chain()
+                    .in_set(InputSystems)
                     .after(update_hovered_tile),
             );
     }

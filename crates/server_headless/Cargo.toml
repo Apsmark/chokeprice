@@ -8,12 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-bevy = { workspace = true, features = ["default_app", "std"] }
+bevy = { workspace = true, features = ["default_app", "std", "bevy_log"] }
 blake3.workspace = true
 lightyear = { workspace = true, features = ["server", "netcode", "udp"] }
 net_protocol.workspace = true
 serde.workspace = true
 sim_core.workspace = true
+
+[dev-dependencies]
+lightyear = { workspace = true, features = ["client", "server", "netcode", "udp"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

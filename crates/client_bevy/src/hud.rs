@@ -8,6 +8,7 @@ use sim_core::{BuildingKind, MILLI_UNIT, TilePos as SimTilePos};
 
 use crate::input::SelectedTool;
 use crate::map::HoveredTile;
+use crate::net::{NetSessionState, SyncStatus};
 use crate::sim::{HudToast, LocalSimWorld};
 
 /// Marker component for the top-bar HUD container.
@@ -24,6 +25,11 @@ pub struct TopBarCreditsText;
 #[derive(Component, Reflect, Default)]
 #[reflect(Component)]
 pub struct TopBarToolText;
+
+/// Marker component for the top-right multiplayer peer roster and lockstep sync badge.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct TopBarNetStatusText;
 
 /// Marker component for the brief command-error toast container.
 #[derive(Component, Reflect, Default)]
@@ -53,6 +59,7 @@ impl Plugin for HudPlugin {
         app.register_type::<TopBarRoot>()
             .register_type::<TopBarCreditsText>()
             .register_type::<TopBarToolText>()
+            .register_type::<TopBarNetStatusText>()
             .register_type::<ToastRoot>()
             .register_type::<ToastText>()
             .register_type::<StatusBarRoot>()
@@ -63,6 +70,7 @@ impl Plugin for HudPlugin {
                 (
                     update_top_bar_credits,
                     update_top_bar_tool,
+                    update_top_bar_net_status,
                     update_error_toast,
                     update_status_bar,
                 ),
@@ -70,7 +78,12 @@ impl Plugin for HudPlugin {
     }
 }
 
-fn spawn_hud(mut commands: Commands, sim: Res<LocalSimWorld>, selected: Res<SelectedTool>) {
+fn spawn_hud(
+    mut commands: Commands,
+    sim: Res<LocalSimWorld>,
+    selected: Res<SelectedTool>,
+    session: Option<Res<NetSessionState>>,
+) {
     let treasury = sim.world().treasury();
     let initial_credits = format_credits_banner(
         treasury.credits_milli,
@@ -78,8 +91,9 @@ fn spawn_hud(mut commands: Commands, sim: Res<LocalSimWorld>, selected: Res<Sele
         &sim.world().profile().name,
     );
     let initial_tool = format_tool_banner(selected.0);
+    let (initial_net_text, initial_net_color) = format_net_status(session.as_deref());
 
-    // Top-bar HUD: Planet name, live Credits, Credits/sec delta, and active building tool.
+    // Top-bar HUD: Planet name + Credits, active building tool, and top-right Peer/Sync status.
     commands.spawn((
         Name::new("TopBarHud"),
         TopBarRoot,
@@ -95,7 +109,7 @@ fn spawn_hud(mut commands: Commands, sim: Res<LocalSimWorld>, selected: Res<Sele
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::SpaceBetween,
             align_items: AlignItems::Center,
-            column_gap: px(20.0),
+            column_gap: px(16.0),
             ..default()
         },
         BackgroundColor(Color::srgba(0.06, 0.05, 0.06, 0.90)),
@@ -107,7 +121,7 @@ fn spawn_hud(mut commands: Commands, sim: Res<LocalSimWorld>, selected: Res<Sele
                 Text::new(initial_credits),
                 TextFont {
                     font: FontSource::default(),
-                    font_size: FontSize::Px(15.0),
+                    font_size: FontSize::Px(14.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.98, 0.90, 0.72)),
@@ -118,10 +132,21 @@ fn spawn_hud(mut commands: Commands, sim: Res<LocalSimWorld>, selected: Res<Sele
                 Text::new(initial_tool),
                 TextFont {
                     font: FontSource::default(),
-                    font_size: FontSize::Px(14.0),
+                    font_size: FontSize::Px(13.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.86, 0.92, 0.96)),
+            ),
+            (
+                Name::new("TopBarNetStatusText"),
+                TopBarNetStatusText,
+                Text::new(initial_net_text),
+                TextFont {
+                    font: FontSource::default(),
+                    font_size: FontSize::Px(13.5),
+                    ..default()
+                },
+                TextColor(initial_net_color),
             ),
         ],
     ));
@@ -220,6 +245,26 @@ fn update_top_bar_tool(
     **text = format_tool_banner(selected.0);
 }
 
+fn update_top_bar_net_status(
+    session: Option<Res<NetSessionState>>,
+    mut text_q: Query<(&mut Text, &mut TextColor), With<TopBarNetStatusText>>,
+) {
+    let Some(session) = session else {
+        return;
+    };
+    if !session.is_changed() {
+        return;
+    }
+
+    let Ok((mut text, mut color)) = text_q.single_mut() else {
+        return;
+    };
+
+    let (next_text, next_color) = format_net_status(Some(&session));
+    **text = next_text;
+    color.0 = next_color;
+}
+
 fn update_error_toast(
     toast: Res<HudToast>,
     mut root_q: Query<&mut Visibility, With<ToastRoot>>,
@@ -301,9 +346,48 @@ fn format_tool_banner(tool: BuildingKind) -> String {
     };
     let cost_whole = tool.build_cost_milli() / MILLI_UNIT;
     format!(
-        "Tool: [{key}] {} ({glyph}) {cost_whole} cr   |   1-4 Select  LMB Place  RMB Demolish",
+        "Tool: [{key}] {} ({glyph}) {cost_whole} cr   |   1-4  LMB  RMB",
         tool.display_name()
     )
+}
+
+fn format_net_status(session: Option<&NetSessionState>) -> (String, Color) {
+    let Some(session) = session else {
+        return ("Mode: SOLO".to_owned(), Color::srgb(0.72, 0.78, 0.84));
+    };
+
+    let peer_list = if session.peers.is_empty() {
+        "--".to_owned()
+    } else {
+        session
+            .peers
+            .iter()
+            .map(|peer| {
+                if Some(peer.player_id) == session.local_player_id {
+                    format!("{}*", peer.name)
+                } else {
+                    peer.name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    match session.sync_status {
+        SyncStatus::Solo => ("Mode: SOLO".to_owned(), Color::srgb(0.72, 0.78, 0.84)),
+        SyncStatus::Connecting => (
+            format!("Peers: {peer_list}  |  CONNECTING"),
+            Color::srgb(0.98, 0.78, 0.38),
+        ),
+        SyncStatus::SyncOk { .. } => (
+            format!("Peers: {peer_list}  |  SYNC OK"),
+            Color::srgb(0.45, 0.96, 0.58),
+        ),
+        SyncStatus::Desync { tick, .. } => (
+            format!("Peers: {peer_list}  |  DESYNC @ t{}", tick.0),
+            Color::srgb(1.0, 0.36, 0.32),
+        ),
+    }
 }
 
 /// Format an integer milli-unit amount with thousand separators and `.000` decimals.

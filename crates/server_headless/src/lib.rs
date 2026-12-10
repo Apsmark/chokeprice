@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Shared authoritative Lightyear 0.31 server simulation plugin.
+//!
+//! Reused identically by `server_headless` (dedicated headless server) and
+//! `client_bevy --host` (host-client co-op session) so command validation,
+//! deterministic ordering, snapshots, checksums, and cursor routing never diverge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+
+use bevy::prelude::*;
+use lightyear::prelude::server::*;
+use lightyear::prelude::*;
+use net_protocol::{
+    AcceptedCommand, AcceptedCommandBatch, CHECKSUM_INTERVAL_TICKS, CURSOR_SEND_INTERVAL,
+    ChecksumReport, ClientCommandRequest, ClientCursorUpdate, ClientHello, CommandRejected,
+    CursorUnreliableChannel, DEV_PRIVATE_KEY, DesyncLogRole, JsonlDesyncLogger, PROTOCOL_ID,
+    PeerCursor, PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel, WorldSnapshot,
+    command_batch_hash, peer_color_for_id, sanitize_peer_name,
+};
+use sim_core::{PlayerCommand, PlayerId, SimWorld, TilePos};
+
+/// Authoritative server `SimWorld` wrapper.
+///
+/// Keeping `world` private enforces that all state changes flow strictly through
+/// `SimWorld::apply_command` and `SimWorld::step` in `step_authoritative_sim`.
+#[derive(Resource)]
+pub struct AuthoritativeSimWorld {
+    world: SimWorld,
+}
+
+impl AuthoritativeSimWorld {
+    pub fn new(world: SimWorld) -> Self {
+        Self { world }
+    }
+
+    /// Read-only view of the authoritative simulation world.
+    pub fn world(&self) -> &SimWorld {
+        &self.world
+    }
+}
+
+/// Marker attached to a connected `ClientOf` entity after its initial `WorldSnapshot` is queued.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct WelcomedPeer {
+    pub player_id: PlayerId,
+}
+
+/// Server-tracked metadata for one connected co-op peer.
+#[derive(Clone, Debug)]
+pub struct ConnectedPeer {
+    pub entity: Entity,
+    pub player_id: PlayerId,
+    pub name: String,
+    pub color_rgb: [u8; 3],
+    pub cursor: Option<TilePos>,
+}
+
+/// Deterministic registry of active peers ordered by `PlayerId`.
+#[derive(Resource)]
+pub struct ConnectedPeerRegistry {
+    next_player_id: u16,
+    by_entity: BTreeMap<Entity, PlayerId>,
+    peers: BTreeMap<PlayerId, ConnectedPeer>,
+    roster_dirty: bool,
+    cursors_dirty: bool,
+}
+
+impl Default for ConnectedPeerRegistry {
+    fn default() -> Self {
+        Self {
+            next_player_id: 1,
+            by_entity: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            roster_dirty: false,
+            cursors_dirty: false,
+        }
+    }
+}
+
+impl ConnectedPeerRegistry {
+    fn allocate_player_id(&mut self) -> PlayerId {
+        let id = PlayerId(self.next_player_id);
+        self.next_player_id = self.next_player_id.saturating_add(1);
+        id
+    }
+
+    /// Current connected peer count.
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Returns `true` when zero peers are connected.
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// Snapshot of connected peer descriptors sorted by `PlayerId`.
+    pub fn peers_sorted(&self) -> Vec<PeerDescriptor> {
+        self.peers
+            .values()
+            .map(|peer| PeerDescriptor {
+                player_id: peer.player_id,
+                name: peer.name.clone(),
+                color_rgb: peer.color_rgb,
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueuedServerCommand {
+    entity: Entity,
+    player_id: PlayerId,
+    client_seq: u32,
+    arrival_order: u64,
+    command: PlayerCommand,
+    suppress_occupied_toast: bool,
+}
+
+/// Commands received in `PreUpdate` awaiting deterministic ordering in the next 10 Hz `FixedUpdate`.
+#[derive(Resource, Default)]
+struct ServerCommandInbox {
+    queue: Vec<QueuedServerCommand>,
+    next_arrival_order: u64,
+}
+
+impl ServerCommandInbox {
+    fn push(&mut self, entity: Entity, player_id: PlayerId, req: ClientCommandRequest) {
+        let arrival_order = self.next_arrival_order;
+        self.next_arrival_order = self.next_arrival_order.saturating_add(1);
+        self.queue.push(QueuedServerCommand {
+            entity,
+            player_id,
+            client_seq: req.client_seq,
+            arrival_order,
+            command: req.command,
+            suppress_occupied_toast: req.suppress_occupied_toast,
+        });
+    }
+}
+
+#[derive(Resource)]
+struct CursorBroadcastTimer(Timer);
+
+impl Default for CursorBroadcastTimer {
+    fn default() -> Self {
+        Self(Timer::new(CURSOR_SEND_INTERVAL, TimerMode::Repeating))
+    }
+}
+
+/// Spawn a Netcode UDP server entity listening on `bind_addr` and trigger `Start`.
+pub fn spawn_netcode_udp_server(commands: &mut Commands, bind_addr: SocketAddr) -> Entity {
+    let mut netcode_config = lightyear::prelude::server::NetcodeConfig::default()
+        .with_protocol_id(PROTOCOL_ID)
+        .with_key(DEV_PRIVATE_KEY);
+    // Allow clients connecting to 127.0.0.1 or a LAN IP when binding to 0.0.0.0.
+    netcode_config.server_addr_check = false;
+
+    let server_entity = commands
+        .spawn((
+            NetcodeServer::new(netcode_config),
+            LocalAddr(bind_addr),
+            ServerUdpIo,
+        ))
+        .id();
+    commands.trigger(Start {
+        entity: server_entity,
+    });
+    server_entity
+}
+
+/// Authoritative simulation and command-replication plugin for Lightyear 0.31 servers.
+pub struct AuthoritativeServerPlugin;
+
+impl Plugin for AuthoritativeServerPlugin {
+    fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<JsonlDesyncLogger>() {
+            app.insert_resource(JsonlDesyncLogger::disabled(
+                DesyncLogRole::HeadlessServer,
+                "server",
+            ));
+        }
+
+        app.init_resource::<ConnectedPeerRegistry>()
+            .init_resource::<ServerCommandInbox>()
+            .init_resource::<CursorBroadcastTimer>()
+            .add_systems(
+                PreUpdate,
+                (
+                    prune_disconnected_peers,
+                    welcome_new_peers,
+                    drain_client_hello,
+                    drain_client_commands,
+                    drain_client_cursors,
+                    broadcast_roster_if_dirty,
+                )
+                    .chain()
+                    .after(MessageSystems::Receive),
+            )
+            .add_systems(FixedUpdate, step_authoritative_sim)
+            .add_systems(Update, broadcast_cursors_throttled);
+    }
+}
+
+type ActivePeerFilter = (With<ClientOf>, With<Connected>, Without<Disconnected>);
+type ConnectedPeerFilter = (With<ClientOf>, With<Connected>);
+type UnwelcomedPeerFilter = (
+    With<ClientOf>,
+    With<Connected>,
+    Without<WelcomedPeer>,
+    Without<Disconnected>,
+);
+
+fn active_welcomed_entities(
+    registry: &ConnectedPeerRegistry,
+    alive_q: &Query<Entity, ActivePeerFilter>,
+) -> BTreeSet<Entity> {
+    registry
+        .by_entity
+        .keys()
+        .copied()
+        .filter(|entity| alive_q.get(*entity).is_ok())
+        .collect()
+}
+
+fn prune_disconnected_peers(
+    alive_q: Query<Entity, ActivePeerFilter>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+) {
+    let dead: Vec<Entity> = registry
+        .by_entity
+        .keys()
+        .copied()
+        .filter(|entity| alive_q.get(*entity).is_err())
+        .collect();
+
+    for entity in dead {
+        if let Some(player_id) = registry.by_entity.remove(&entity) {
+            if let Some(removed) = registry.peers.remove(&player_id) {
+                info!(
+                    "Peer disconnected: {} (PlayerId({}))",
+                    removed.name, player_id.0
+                );
+            }
+            registry.roster_dirty = true;
+            registry.cursors_dirty = true;
+        }
+    }
+}
+
+fn welcome_new_peers(
+    mut commands: Commands,
+    new_peers_q: Query<Entity, UnwelcomedPeerFilter>,
+    sim: Res<AuthoritativeSimWorld>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+    mut sender: ServerMultiMessageSender,
+) {
+    let mut new_entities: Vec<Entity> = new_peers_q.iter().collect();
+    new_entities.sort_unstable();
+
+    for entity in new_entities {
+        let player_id = registry.allocate_player_id();
+        let name = sanitize_peer_name("", player_id);
+        let color_rgb = peer_color_for_id(player_id);
+
+        let snapshot = match WorldSnapshot::from_world(player_id, sim.world()) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                error!(
+                    "Failed to serialize WorldSnapshot for PlayerId({}): {err}",
+                    player_id.0
+                );
+                continue;
+            }
+        };
+
+        if let Err(err) =
+            sender.send_to_entities::<WorldSnapshot, ReliableOrderedChannel>(&snapshot, [entity])
+        {
+            error!("Failed to send WorldSnapshot to {entity:?}: {err}");
+            continue;
+        }
+
+        info!(
+            "Welcomed peer {} (PlayerId({})) at tick {}",
+            name,
+            player_id.0,
+            sim.world().tick().0
+        );
+
+        registry.by_entity.insert(entity, player_id);
+        registry.peers.insert(
+            player_id,
+            ConnectedPeer {
+                entity,
+                player_id,
+                name,
+                color_rgb,
+                cursor: None,
+            },
+        );
+        registry.roster_dirty = true;
+        registry.cursors_dirty = true;
+
+        commands.entity(entity).insert(WelcomedPeer { player_id });
+    }
+}
+
+fn drain_client_hello(
+    mut receivers_q: Query<(Entity, &mut MessageReceiver<ClientHello>), ConnectedPeerFilter>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+) {
+    for (entity, mut receiver) in &mut receivers_q {
+        for hello in receiver.receive() {
+            let Some(&player_id) = registry.by_entity.get(&entity) else {
+                continue;
+            };
+            let clean = sanitize_peer_name(&hello.name, player_id);
+            if let Some(peer) = registry.peers.get_mut(&player_id)
+                && peer.name != clean
+            {
+                info!(
+                    "Peer PlayerId({}) set display name to '{}'",
+                    player_id.0, clean
+                );
+                peer.name = clean;
+                registry.roster_dirty = true;
+            }
+        }
+    }
+}
+
+fn drain_client_commands(
+    mut receivers_q: Query<
+        (Entity, &mut MessageReceiver<ClientCommandRequest>),
+        ConnectedPeerFilter,
+    >,
+    registry: Res<ConnectedPeerRegistry>,
+    mut inbox: ResMut<ServerCommandInbox>,
+) {
+    for (entity, mut receiver) in &mut receivers_q {
+        let Some(&player_id) = registry.by_entity.get(&entity) else {
+            // Drain anyway so buffers stay tidy if peer is disconnecting.
+            for _ in receiver.receive() {}
+            continue;
+        };
+        for req in receiver.receive() {
+            inbox.push(entity, player_id, req);
+        }
+    }
+}
+
+fn drain_client_cursors(
+    mut receivers_q: Query<(Entity, &mut MessageReceiver<ClientCursorUpdate>), ConnectedPeerFilter>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+) {
+    for (entity, mut receiver) in &mut receivers_q {
+        let Some(&player_id) = registry.by_entity.get(&entity) else {
+            for _ in receiver.receive() {}
+            continue;
+        };
+        let mut latest: Option<Option<TilePos>> = None;
+        for update in receiver.receive() {
+            latest = Some(update.tile);
+        }
+        if let Some(tile) = latest
+            && let Some(peer) = registry.peers.get_mut(&player_id)
+            && peer.cursor != tile
+        {
+            peer.cursor = tile;
+            registry.cursors_dirty = true;
+        }
+    }
+}
+
+fn broadcast_roster_if_dirty(
+    alive_q: Query<Entity, ActivePeerFilter>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+    mut sender: ServerMultiMessageSender,
+) {
+    if !registry.roster_dirty {
+        return;
+    }
+
+    let targets = active_welcomed_entities(&registry, &alive_q);
+    if targets.is_empty() {
+        return;
+    }
+
+    let roster = PeerRoster {
+        peers: registry.peers_sorted(),
+    };
+    if let Err(err) =
+        sender.send_to_entities::<PeerRoster, ReliableOrderedChannel>(&roster, &targets)
+    {
+        error!("Failed to broadcast PeerRoster: {err}");
+        return;
+    }
+    registry.roster_dirty = false;
+}
+
+fn step_authoritative_sim(
+    alive_q: Query<Entity, ActivePeerFilter>,
+    mut sim: ResMut<AuthoritativeSimWorld>,
+    mut inbox: ResMut<ServerCommandInbox>,
+    registry: Res<ConnectedPeerRegistry>,
+    logger: Res<JsonlDesyncLogger>,
+    mut sender: ServerMultiMessageSender,
+) {
+    let mut queued = core::mem::take(&mut inbox.queue);
+    // Deterministic ordering within the tick: (PlayerId, client_seq, arrival_order).
+    queued.sort_by_key(|item| (item.player_id, item.client_seq, item.arrival_order));
+
+    let tick = sim.world.tick();
+    let mut accepted = Vec::new();
+
+    for item in queued {
+        match sim.world.apply_command(tick, item.player_id, item.command) {
+            Ok(_event) => {
+                accepted.push(AcceptedCommand {
+                    player_id: item.player_id,
+                    command: item.command,
+                });
+            }
+            Err(error) => {
+                if alive_q.get(item.entity).is_ok() {
+                    let rejection = CommandRejected {
+                        tick,
+                        error,
+                        suppress_occupied_toast: item.suppress_occupied_toast,
+                    };
+                    if let Err(err) = sender
+                        .send_to_entities::<CommandRejected, ReliableOrderedChannel>(
+                            &rejection,
+                            [item.entity],
+                        )
+                    {
+                        error!(
+                            "Failed to send targeted CommandRejected to {:?}: {err}",
+                            item.entity
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    sim.world.step();
+
+    let next_tick = sim.world.tick();
+    let cmd_hash = command_batch_hash(tick, &accepted);
+    let state_hash = sim.world.state_hash();
+    logger.record(u64::from(next_tick.0), cmd_hash, state_hash);
+
+    let targets = active_welcomed_entities(&registry, &alive_q);
+    if targets.is_empty() {
+        return;
+    }
+
+    let batch = AcceptedCommandBatch {
+        tick,
+        commands: accepted,
+    };
+    if let Err(err) =
+        sender.send_to_entities::<AcceptedCommandBatch, ReliableOrderedChannel>(&batch, &targets)
+    {
+        error!(
+            "Failed to broadcast AcceptedCommandBatch at tick {}: {err}",
+            tick.0
+        );
+    }
+
+    if next_tick.0.is_multiple_of(CHECKSUM_INTERVAL_TICKS) {
+        let report = ChecksumReport {
+            tick: next_tick,
+            state_hash,
+        };
+        if let Err(err) =
+            sender.send_to_entities::<ChecksumReport, ReliableOrderedChannel>(&report, &targets)
+        {
+            error!(
+                "Failed to broadcast ChecksumReport at tick {}: {err}",
+                next_tick.0
+            );
+        }
+    }
+}
+
+fn broadcast_cursors_throttled(
+    time: Res<Time>,
+    alive_q: Query<Entity, ActivePeerFilter>,
+    mut timer: ResMut<CursorBroadcastTimer>,
+    mut registry: ResMut<ConnectedPeerRegistry>,
+    mut sender: ServerMultiMessageSender,
+) {
+    timer.0.tick(time.delta());
+    if !timer.0.just_finished() || !registry.cursors_dirty {
+        return;
+    }
+
+    let targets = active_welcomed_entities(&registry, &alive_q);
+    if targets.is_empty() {
+        return;
+    }
+
+    let batch = PeerCursorBatch {
+        cursors: registry
+            .peers
+            .values()
+            .map(|peer| PeerCursor {
+                player_id: peer.player_id,
+                tile: peer.cursor,
+            })
+            .collect(),
+    };
+    if let Err(err) =
+        sender.send_to_entities::<PeerCursorBatch, CursorUnreliableChannel>(&batch, &targets)
+    {
+        error!("Failed to broadcast PeerCursorBatch: {err}");
+        return;
+    }
+    registry.cursors_dirty = false;
+}

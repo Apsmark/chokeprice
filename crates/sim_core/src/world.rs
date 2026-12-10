@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Authoritative shared-company simulation world, economy stepping, and canonical hashing.
 
+use core::fmt;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::economy::{
 };
 use crate::mapgen::TerrainGrid;
 use crate::network::compute_networks;
-use crate::profile::PlanetProfile;
+use crate::profile::{PlanetProfile, ProfileError};
 use crate::types::{
     Building, BuildingKind, MILLI_UNIT, NetworkId, PlayerId, ResourceKind, StallReason,
     TICKS_PER_SECOND, Terrain, Tick, TilePos,
@@ -82,6 +83,42 @@ struct CanonicalState<'a> {
     buildings: &'a BTreeMap<TilePos, Building>,
     treasury: &'a CompanyTreasury,
 }
+
+#[derive(Deserialize)]
+struct CanonicalStateOwned {
+    tick: Tick,
+    profile: PlanetProfile,
+    terrain: TerrainGrid,
+    buildings: BTreeMap<TilePos, Building>,
+    treasury: CompanyTreasury,
+}
+
+/// Errors produced when decoding or validating a canonical `SimWorld` snapshot.
+#[derive(Debug)]
+pub enum SnapshotError {
+    Postcard(postcard::Error),
+    InvalidProfile(ProfileError),
+    TerrainDimensionMismatch,
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Postcard(err) => write!(f, "failed to decode canonical world bytes: {err}"),
+            Self::InvalidProfile(err) => {
+                write!(f, "snapshot contains invalid planet profile: {err}")
+            }
+            Self::TerrainDimensionMismatch => {
+                write!(
+                    f,
+                    "snapshot terrain grid dimensions do not match planet profile"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
 
 /// Complete authoritative simulation state for a single planet session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,6 +426,41 @@ impl SimWorld {
             treasury: &self.treasury,
         };
         postcard::to_allocvec(&snapshot)
+    }
+
+    /// Reconstruct an exact lockstep `SimWorld` from canonical `postcard` snapshot bytes.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let state: CanonicalStateOwned =
+            postcard::from_bytes(bytes).map_err(SnapshotError::Postcard)?;
+        state
+            .profile
+            .validate()
+            .map_err(SnapshotError::InvalidProfile)?;
+
+        let expected_len = (state.profile.width as usize)
+            .checked_mul(state.profile.height as usize)
+            .ok_or(SnapshotError::TerrainDimensionMismatch)?;
+        if state.terrain.width() != state.profile.width
+            || state.terrain.height() != state.profile.height
+            || state.terrain.len() != expected_len
+        {
+            return Err(SnapshotError::TerrainDimensionMismatch);
+        }
+
+        let networks = compute_networks(
+            &state.buildings,
+            state.terrain.width(),
+            state.terrain.height(),
+        );
+
+        Ok(Self {
+            tick: state.tick,
+            profile: state.profile,
+            terrain: state.terrain,
+            buildings: state.buildings,
+            networks,
+            treasury: state.treasury,
+        })
     }
 
     /// Deterministic `blake3` digest over canonical `postcard`-serialized simulation state.
@@ -986,5 +1058,51 @@ mod tests {
                 Some(StallReason::NoPowerOrLink)
             );
         }
+    }
+
+    #[test]
+    fn canonical_snapshot_round_trips_exact_state_and_hash() {
+        let mut world = flat_world(2_000_000);
+        let p1 = PlayerId(1);
+        world
+            .apply_command(
+                Tick(0),
+                p1,
+                PlayerCommand::PlaceBuilding {
+                    pos: TilePos::new(1, 2),
+                    kind: BuildingKind::Extractor,
+                },
+            )
+            .expect("extractor");
+        world
+            .apply_command(
+                Tick(0),
+                p1,
+                PlayerCommand::PlaceBuilding {
+                    pos: TilePos::new(2, 2),
+                    kind: BuildingKind::Processor,
+                },
+            )
+            .expect("processor");
+        world
+            .apply_command(
+                Tick(0),
+                p1,
+                PlayerCommand::PlaceBuilding {
+                    pos: TilePos::new(3, 2),
+                    kind: BuildingKind::ExportHub,
+                },
+            )
+            .expect("hub");
+        for _ in 0..15 {
+            world.step();
+        }
+
+        let bytes = world.canonical_bytes().expect("serialize canonical bytes");
+        let restored = SimWorld::from_canonical_bytes(&bytes).expect("restore canonical bytes");
+
+        assert_eq!(restored, world);
+        assert_eq!(restored.state_hash(), world.state_hash());
+        assert_eq!(restored.tick(), Tick(15));
     }
 }

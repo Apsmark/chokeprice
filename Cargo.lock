@@ -2719,6 +2719,7 @@ dependencies = [
  "net_protocol",
  "ron",
  "serde",
+ "server_headless",
  "sim_core",
 ]
 
@@ -4935,6 +4936,7 @@ dependencies = [
  "lightyear_replication",
  "lightyear_sync",
  "lightyear_transport",
+ "metrics",
  "serde",
  "tracing",
 ]
@@ -5024,6 +5026,7 @@ dependencies = [
  "lightyear_sync",
  "lightyear_transport",
  "lightyear_utils",
+ "metrics",
  "serde",
  "tracing",
  "variadics_please",
@@ -5064,6 +5067,7 @@ dependencies = [
  "lightyear_serde",
  "lightyear_transport",
  "lightyear_utils",
+ "metrics",
  "serde",
  "thiserror 2.0.21",
  "tracing",
@@ -5165,6 +5169,7 @@ dependencies = [
  "lightyear_replication",
  "lightyear_sync",
  "lightyear_utils",
+ "metrics",
  "parking_lot",
  "seahash",
  "serde",
@@ -5218,6 +5223,7 @@ dependencies = [
  "lightyear_sync",
  "lightyear_transport",
  "lightyear_utils",
+ "metrics",
  "seahash",
  "serde",
  "smallvec",
@@ -5339,6 +5345,7 @@ dependencies = [
  "lightyear_link",
  "lightyear_serde",
  "lightyear_utils",
+ "metrics",
  "no_std_io2",
  "nonzero_ext",
  "ringbuffer",
@@ -5361,6 +5368,7 @@ dependencies = [
  "lightyear_core",
  "lightyear_link",
  "lightyear_utils",
+ "metrics",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -5376,6 +5384,7 @@ dependencies = [
  "bevy_reflect",
  "bevy_utils",
  "hashbrown 0.17.2",
+ "metrics",
  "pastey",
  "seahash",
  "tracing",
@@ -5714,7 +5723,9 @@ dependencies = [
  "lightyear",
  "postcard",
  "serde",
+ "serde_json",
  "sim_core",
+ "tracing",
 ]
 
 [[package]]
@@ -7659,6 +7670,7 @@ dependencies = [
  "lightyear",
  "net_protocol",
  "serde",
+ "serde_json",
  "sim_core",
 ]
 

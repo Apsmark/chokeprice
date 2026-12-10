@@ -1,50 +1,79 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Authoritative local `SimWorld` resource, 10 Hz fixed simulation loop, and command queue.
+//! Read-only-exposed `SimWorld` mirror, solo 10 Hz tick driver, and HUD toast queue.
 
 use std::collections::VecDeque;
 
 use bevy::prelude::*;
-use sim_core::{CommandError, PlayerCommand, PlayerId, SimWorld, TICKS_PER_SECOND};
+use sim_core::{CommandError, PlayerCommand, PlayerId, SimWorld, TICKS_PER_SECOND, Tick};
 
-/// Relative path under `assets/` for the Session 3 prototype planet profile.
+use crate::net::SessionMode;
+
+/// Relative path under `assets/` for the prototype planet profile.
 pub const PLANET_PROFILE_ASSET_PATH: &str = "planets/mars_prototype.ron";
 
-/// Local player identifier for single-client Session 3 command submission.
-pub const LOCAL_PLAYER_ID: PlayerId = PlayerId(1);
+/// Local player identifier for `--solo` mode.
+pub const SOLO_PLAYER_ID: PlayerId = PlayerId(1);
 
 /// Duration in seconds that an error toast remains visible on the HUD.
 const TOAST_DURATION_SECS: f32 = 2.5;
 
-/// Read-only-exposed wrapper around the authoritative `SimWorld`.
+/// Read-only-exposed wrapper around the client's local mirror of `SimWorld`.
 ///
-/// Keeping `world` private to this module guarantees that rendering, camera,
-/// input, and HUD systems can only inspect state through `.world()` while all
-/// mutations flow exclusively through `SimWorld::apply_command` and `SimWorld::step`
-/// inside `run_sim_tick`.
+/// Keeping `world` private to `crate::sim` and exposing controlled `pub(crate)`
+/// helpers exclusively for `crate::net` ensures rendering, camera, input, and HUD
+/// systems only ever inspect state through `.world()` and never mutate simulation
+/// truth directly outside command execution.
 #[derive(Resource)]
 pub struct LocalSimWorld {
     world: SimWorld,
+    snapshot_epoch: u64,
 }
 
 impl LocalSimWorld {
     pub fn new(world: SimWorld) -> Self {
-        Self { world }
+        Self {
+            world,
+            snapshot_epoch: 0,
+        }
     }
 
-    /// Read-only view of the authoritative simulation world.
+    /// Read-only view of the mirrored simulation world.
     pub fn world(&self) -> &SimWorld {
         &self.world
     }
+
+    /// Monotonic counter incremented whenever a full `WorldSnapshot` replaces `world`.
+    pub const fn snapshot_epoch(&self) -> u64 {
+        self.snapshot_epoch
+    }
+
+    pub(crate) fn replace_from_snapshot(&mut self, world: SimWorld) {
+        self.world = world;
+        self.snapshot_epoch = self.snapshot_epoch.saturating_add(1);
+    }
+
+    pub(crate) fn apply_replicated_command(
+        &mut self,
+        tick: Tick,
+        player_id: PlayerId,
+        cmd: PlayerCommand,
+    ) -> Result<(), CommandError> {
+        self.world.apply_command(tick, player_id, cmd).map(|_| ())
+    }
+
+    pub(crate) fn step_replicated(&mut self) {
+        self.world.step();
+    }
 }
 
-/// Pending player command awaiting submission on the next 10 Hz simulation tick.
+/// Pending player command awaiting solo execution or network submission to the Host.
 #[derive(Clone, Copy, Debug)]
 pub struct QueuedCommand {
     pub cmd: PlayerCommand,
     pub suppress_occupied_toast: bool,
 }
 
-/// FIFO queue bridging frame-rate `Update` input to 10 Hz `FixedUpdate` execution.
+/// FIFO queue bridging frame-rate `Update` input to solo `FixedUpdate` or Lightyear outbound send.
 #[derive(Resource, Default)]
 pub struct PendingCommands {
     queue: VecDeque<QueuedCommand>,
@@ -56,6 +85,10 @@ impl PendingCommands {
             cmd,
             suppress_occupied_toast,
         });
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<QueuedCommand> {
+        self.queue.pop_front()
     }
 }
 
@@ -73,27 +106,38 @@ impl HudToast {
     }
 }
 
-/// Plugin driving `LocalSimWorld` at 10 Hz in `FixedUpdate`.
+/// Plugin driving solo simulation ticks at 10 Hz (`FixedUpdate`) and toast lifetimes.
 pub struct SimPlugin;
 
 impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Time::<Fixed>::from_hz(f64::from(TICKS_PER_SECOND)))
-            .init_resource::<PendingCommands>()
+        if app.world().get_resource::<Time<Fixed>>().is_none() {
+            app.insert_resource(Time::<Fixed>::from_hz(f64::from(TICKS_PER_SECOND)));
+        } else {
+            app.world_mut()
+                .resource_mut::<Time<Fixed>>()
+                .set_timestep_hz(f64::from(TICKS_PER_SECOND));
+        }
+
+        app.init_resource::<PendingCommands>()
             .init_resource::<HudToast>()
-            .add_systems(FixedUpdate, run_sim_tick)
+            .add_systems(FixedUpdate, run_solo_sim_tick.run_if(is_solo_mode))
             .add_systems(Update, tick_toast_timer);
     }
 }
 
-fn run_sim_tick(
+fn is_solo_mode(session: Option<Res<crate::net::NetSessionState>>) -> bool {
+    session.is_none_or(|state| matches!(state.mode, SessionMode::Solo))
+}
+
+fn run_solo_sim_tick(
     mut sim: ResMut<LocalSimWorld>,
     mut pending: ResMut<PendingCommands>,
     mut toast: ResMut<HudToast>,
 ) {
-    while let Some(queued) = pending.queue.pop_front() {
+    while let Some(queued) = pending.pop_front() {
         let tick = sim.world.tick();
-        match sim.world.apply_command(tick, LOCAL_PLAYER_ID, queued.cmd) {
+        match sim.world.apply_command(tick, SOLO_PLAYER_ID, queued.cmd) {
             Ok(_event) => {}
             Err(CommandError::TileOccupied { .. }) if queued.suppress_occupied_toast => {}
             Err(err) => {

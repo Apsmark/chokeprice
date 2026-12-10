@@ -11,6 +11,7 @@ publish.workspace = true
 default = ["dev-brp"]
 audio = ["bevy/audio"]
 dev-brp = ["bevy/bevy_remote", "dep:bevy_brp_extras"]
+lightyear-debug = ["lightyear/debug"]
 
 [dependencies]
 bevy = { workspace = true, features = ["2d", "ui", "png"] }
@@ -21,6 +22,7 @@ lightyear = { workspace = true, features = ["client", "server", "netcode", "udp"
 net_protocol.workspace = true
 ron.workspace = true
 serde.workspace = true
+server_headless = { path = "../server_headless" }
 sim_core.workspace = true
 
 [lints]

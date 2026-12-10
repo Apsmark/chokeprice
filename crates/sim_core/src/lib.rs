@@ -19,7 +19,7 @@ pub use types::{
     Building, BuildingKind, MILLI_UNIT, NetworkId, PlayerId, ResourceKind, StallReason,
     TICKS_PER_SECOND, Terrain, Tick, TilePos,
 };
-pub use world::{CompanyTreasury, SimWorld};
+pub use world::{CompanyTreasury, SimWorld, SnapshotError};
 
 #[cfg(test)]
 mod tests {
