@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! In-game `Esc` pause overlay, sub-panel state, and clean session return/exit UI.
 
+use bevy::ecs::system::SystemParam;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
 use server_headless::AuthoritativeSimWorld;
 
+use crate::mods::ModRegistry;
 use crate::net::{NetSessionState, SessionMode};
 use crate::paths::UserDirs;
 use crate::save_io::SaveCatalog;
@@ -176,7 +178,21 @@ fn spawn_pause_menu(
         });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(SystemParam)]
+struct PauseSubPanelEnv<'w> {
+    saves_root: Option<Res<'w, SavesRootDir>>,
+    user_dirs: Option<Res<'w, UserDirs>>,
+    mods: Option<Res<'w, ModRegistry>>,
+    catalog: ResMut<'w, SaveCatalog>,
+    browser_state: ResMut<'w, SaveBrowserState>,
+    local_sim: Option<Res<'w, LocalSimWorld>>,
+    auth_sim: Option<Res<'w, AuthoritativeSimWorld>>,
+    session: Option<Res<'w, NetSessionState>>,
+    settings: Res<'w, UserSettings>,
+    settings_draft: ResMut<'w, SettingsDraft>,
+    toast: Res<'w, HudToast>,
+}
+
 fn sync_pause_sub_panel(
     mut commands: Commands,
     sub_panel: Res<PauseSubPanel>,
@@ -184,16 +200,7 @@ fn sync_pause_sub_panel(
     mut pause_roots: Query<&mut Visibility, With<PauseMenuRoot>>,
     theme: Res<UiTheme>,
     mut focused: ResMut<FocusedField>,
-    saves_root: Option<Res<SavesRootDir>>,
-    user_dirs: Option<Res<UserDirs>>,
-    mut catalog: ResMut<SaveCatalog>,
-    mut browser_state: ResMut<SaveBrowserState>,
-    local_sim: Option<Res<LocalSimWorld>>,
-    auth_sim: Option<Res<AuthoritativeSimWorld>>,
-    session: Option<Res<NetSessionState>>,
-    settings: Res<UserSettings>,
-    mut settings_draft: ResMut<SettingsDraft>,
-    toast: Res<HudToast>,
+    mut env: PauseSubPanelEnv<'_>,
 ) {
     if !sub_panel.is_changed() {
         return;
@@ -216,30 +223,40 @@ fn sync_pause_sub_panel(
     match *sub_panel {
         PauseSubPanel::None => {}
         PauseSubPanel::SaveGame => {
-            refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
-            *browser_state = SaveBrowserState::default();
+            refresh_catalog_from_env(
+                env.saves_root.as_deref(),
+                env.user_dirs.as_deref(),
+                env.mods.as_deref(),
+                &mut env.catalog,
+            );
+            *env.browser_state = SaveBrowserState::default();
             spawn_pause_save_panel(
                 &mut commands,
                 &theme,
-                &catalog,
-                &browser_state,
-                local_sim.as_deref(),
-                auth_sim.as_deref(),
-                session.as_deref(),
+                &env.catalog,
+                &env.browser_state,
+                env.local_sim.as_deref(),
+                env.auth_sim.as_deref(),
+                env.session.as_deref(),
             );
         }
         PauseSubPanel::LoadGame => {
-            refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
-            *browser_state = SaveBrowserState::default();
-            spawn_pause_load_panel(&mut commands, &theme, &catalog, &browser_state);
+            refresh_catalog_from_env(
+                env.saves_root.as_deref(),
+                env.user_dirs.as_deref(),
+                env.mods.as_deref(),
+                &mut env.catalog,
+            );
+            *env.browser_state = SaveBrowserState::default();
+            spawn_pause_load_panel(&mut commands, &theme, &env.catalog, &env.browser_state);
         }
         PauseSubPanel::Settings => {
             spawn_pause_settings_panel(
                 &mut commands,
                 &theme,
-                &settings,
-                &mut settings_draft,
-                &toast,
+                &env.settings,
+                &mut env.settings_draft,
+                &env.toast,
             );
         }
     }

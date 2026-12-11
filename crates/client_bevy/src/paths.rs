@@ -58,8 +58,7 @@ impl UserDirs {
         self.config_dir.join("settings.ron")
     }
 
-    /// Path to the persistent `mods_enabled.ron` load-order file (consumed in Phase 6).
-    #[allow(dead_code)]
+    /// Path to the persistent `mods_enabled.ron` load-order file.
     #[must_use]
     pub fn mods_enabled_file(&self) -> PathBuf {
         self.config_dir.join("mods_enabled.ron")

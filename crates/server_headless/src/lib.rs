@@ -344,7 +344,7 @@ type ActivePeerFilter = (
     Without<Disconnected>,
     Without<Disconnecting>,
 );
-type ConnectedPeerFilter = (With<ClientOf>, With<Connected>);
+type ConnectedPeerFilter = (With<ClientOf>, With<Connected>, Without<RejectedPeer>);
 type ConnectedHelloFilter = (
     With<ClientOf>,
     With<Connected>,

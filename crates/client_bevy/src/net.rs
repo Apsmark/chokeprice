@@ -109,6 +109,10 @@ impl Default for NetSessionState {
 
 impl NetSessionState {
     pub fn from_mode(mode: SessionMode) -> Self {
+        Self::from_mode_with_mod_hash(mode, vanilla_mod_set_hash())
+    }
+
+    pub fn from_mode_with_mod_hash(mode: SessionMode, local_mod_set_hash: [u8; 32]) -> Self {
         let (local_name, sync_status) = match &mode {
             SessionMode::Solo => ("Solo".to_owned(), SyncStatus::Solo),
             SessionMode::Host { name, .. } => (name.clone(), SyncStatus::Connecting),
@@ -119,7 +123,7 @@ impl NetSessionState {
             mode,
             local_player_id: None,
             local_name,
-            local_mod_set_hash: vanilla_mod_set_hash(),
+            local_mod_set_hash,
             peers: Vec::new(),
             peer_cursors: BTreeMap::new(),
             sync_status,
@@ -294,7 +298,8 @@ fn start_joining_session(
 
     watchdog.restart();
     notice.0 = None;
-    *session = NetSessionState::from_mode(config.mode.clone());
+    *session =
+        NetSessionState::from_mode_with_mod_hash(config.mode.clone(), config.required_mod_set_hash);
     logger.set_role(DesyncLogRole::Client);
     logger.set_peer_id(name.clone());
 
@@ -370,9 +375,12 @@ fn prepare_ingame_session(
 ) {
     match &config.mode {
         SessionMode::Solo => {
-            let world = config.world_source.build_world();
+            let world = config.build_world();
             sim.replace_world(world);
-            *session = NetSessionState::from_mode(SessionMode::Solo);
+            *session = NetSessionState::from_mode_with_mod_hash(
+                SessionMode::Solo,
+                config.required_mod_set_hash,
+            );
             logger.set_role(DesyncLogRole::Host);
             logger.set_peer_id("solo");
         }
@@ -389,9 +397,12 @@ fn prepare_ingame_session(
                 return;
             }
 
-            let world = config.world_source.build_world();
+            let world = config.build_world();
             sim.replace_world(world.clone());
-            *session = NetSessionState::from_mode(config.mode.clone());
+            *session = NetSessionState::from_mode_with_mod_hash(
+                config.mode.clone(),
+                config.required_mod_set_hash,
+            );
             logger.set_role(DesyncLogRole::Host);
             logger.set_peer_id(name.clone());
 

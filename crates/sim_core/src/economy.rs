@@ -56,6 +56,41 @@ impl Default for RulesetConfig {
     }
 }
 
+/// Partial fixed-point economy override parsed from a mod's `economy.ron` file.
+///
+/// Only specified `Some(...)` fields overwrite the target [`RulesetConfig`], allowing
+/// multiple enabled mods to layer cleanly in deterministic load order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RulesetOverride {
+    pub cost_extractor_milli: Option<i64>,
+    pub cost_conduit_milli: Option<i64>,
+    pub cost_processor_milli: Option<i64>,
+    pub cost_export_hub_milli: Option<i64>,
+    pub demolish_refund_ratio_milli: Option<i64>,
+    pub extractor_base_rate_milli: Option<i64>,
+    pub extractor_buffer_cap_milli: Option<i64>,
+    pub processor_base_intake_milli: Option<i64>,
+    pub ore_per_alloy: Option<i64>,
+    pub alloy_price_milli: Option<i64>,
+}
+
+impl RulesetOverride {
+    /// Parse a partial economy override from RON text without filling omitted fields with defaults.
+    ///
+    /// Supports both implicit `Some` syntax (`cost_conduit_milli: 2_500`) and explicit `Some(...)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesetError::Parse`] if RON decoding fails.
+    pub fn from_ron_str(source: &str) -> Result<Self, RulesetError> {
+        ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(source)
+            .map_err(RulesetError::Parse)
+    }
+}
+
 /// Errors produced when parsing or validating a [`RulesetConfig`].
 #[derive(Debug)]
 pub enum RulesetError {
@@ -103,6 +138,49 @@ impl RulesetConfig {
         let config: Self = ron::from_str(source).map_err(RulesetError::Parse)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Atomically apply a [`RulesetOverride`] onto `self`, preserving unspecified fields and
+    /// validating invariants before committing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesetError::InvalidField`] without mutating `self` if the merged ruleset is invalid.
+    pub fn apply_override(&mut self, patch: &RulesetOverride) -> Result<(), RulesetError> {
+        let mut candidate = *self;
+        if let Some(v) = patch.cost_extractor_milli {
+            candidate.cost_extractor_milli = v;
+        }
+        if let Some(v) = patch.cost_conduit_milli {
+            candidate.cost_conduit_milli = v;
+        }
+        if let Some(v) = patch.cost_processor_milli {
+            candidate.cost_processor_milli = v;
+        }
+        if let Some(v) = patch.cost_export_hub_milli {
+            candidate.cost_export_hub_milli = v;
+        }
+        if let Some(v) = patch.demolish_refund_ratio_milli {
+            candidate.demolish_refund_ratio_milli = v;
+        }
+        if let Some(v) = patch.extractor_base_rate_milli {
+            candidate.extractor_base_rate_milli = v;
+        }
+        if let Some(v) = patch.extractor_buffer_cap_milli {
+            candidate.extractor_buffer_cap_milli = v;
+        }
+        if let Some(v) = patch.processor_base_intake_milli {
+            candidate.processor_base_intake_milli = v;
+        }
+        if let Some(v) = patch.ore_per_alloy {
+            candidate.ore_per_alloy = v;
+        }
+        if let Some(v) = patch.alloy_price_milli {
+            candidate.alloy_price_milli = v;
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
     }
 
     /// Validate all non-negativity, ratio, and divisor invariants.
@@ -270,5 +348,41 @@ mod tests {
             neg_price.validate(),
             Err(RulesetError::InvalidField("alloy_price_milli"))
         ));
+    }
+
+    #[test]
+    fn layered_overrides_preserve_earlier_fields_and_latest_wins() {
+        let mut cfg = RulesetConfig::vanilla();
+        let mod_a = RulesetOverride::from_ron_str(
+            r#"(
+                cost_conduit_milli: 2_500,
+                alloy_price_milli: 20_000,
+            )"#,
+        )
+        .expect("mod A override parses");
+        let mod_b = RulesetOverride::from_ron_str(
+            r#"(
+                alloy_price_milli: 32_000,
+                ore_per_alloy: 3,
+            )"#,
+        )
+        .expect("mod B override parses");
+
+        cfg.apply_override(&mod_a).expect("apply mod A");
+        cfg.apply_override(&mod_b).expect("apply mod B");
+
+        assert_eq!(cfg.cost_conduit_milli, 2_500);
+        assert_eq!(cfg.alloy_price_milli, 32_000);
+        assert_eq!(cfg.ore_per_alloy, 3);
+        assert_eq!(cfg.cost_extractor_milli, COST_EXTRACTOR_MILLI);
+
+        // Invalid override leaves `cfg` unchanged.
+        let snapshot = cfg;
+        let bad = RulesetOverride::from_ron_str("(ore_per_alloy: 0)").expect("bad override parses");
+        assert!(matches!(
+            cfg.apply_override(&bad),
+            Err(RulesetError::InvalidField("ore_per_alloy"))
+        ));
+        assert_eq!(cfg, snapshot);
     }
 }

@@ -14,7 +14,7 @@ pub mod types;
 pub mod world;
 
 pub use command::{CommandError, PlayerCommand, SimEvent};
-pub use economy::{RulesetConfig, RulesetError};
+pub use economy::{RulesetConfig, RulesetError, RulesetOverride};
 pub use mapgen::TerrainGrid;
 pub use mods::{
     ModManifest, ModManifestError, ModStamp, compute_mod_set_hash, is_valid_mod_id,

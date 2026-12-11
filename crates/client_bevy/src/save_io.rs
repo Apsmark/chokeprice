@@ -13,6 +13,7 @@ use sim_core::{
     compute_mod_set_hash, decode_save, encode_save, peek_header,
 };
 
+use crate::mods::ModRegistry;
 use crate::paths::UserDirs;
 use crate::settings::UserSettings;
 use crate::sim::{HudToast, LocalSimWorld, is_solo_mode};
@@ -112,6 +113,15 @@ impl fmt::Display for SlotName {
     }
 }
 
+/// Non-blocking warning returned when a loaded `.cpsave` header's `active_mods` differ from
+/// currently enabled mods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveModMismatchWarning {
+    pub expected_hash: [u8; 32],
+    pub found_hash: [u8; 32],
+    pub message: String,
+}
+
 /// Errors produced by client save/load disk operations.
 #[derive(Debug)]
 pub enum SaveIoError {
@@ -125,10 +135,6 @@ pub enum SaveIoError {
     },
     Encode(SaveError),
     Decode(SaveError),
-    ModMismatch {
-        expected_hash: [u8; 32],
-        found_hash: [u8; 32],
-    },
 }
 
 impl fmt::Display for SaveIoError {
@@ -144,14 +150,6 @@ impl fmt::Display for SaveIoError {
             }
             Self::Encode(err) => write!(f, "failed to encode save: {err}"),
             Self::Decode(err) => write!(f, "corrupt or incompatible save: {err}"),
-            Self::ModMismatch {
-                expected_hash,
-                found_hash,
-            } => write!(
-                f,
-                "save active mod set ({:02x}{:02x}..) does not match local enabled mods ({:02x}{:02x}..)",
-                found_hash[0], found_hash[1], expected_hash[0], expected_hash[1]
-            ),
         }
     }
 }
@@ -546,15 +544,16 @@ pub fn save_world_to_slot(
     })
 }
 
-/// Read, `blake3`-verify, and decode an arbitrary `.cpsave` file path, enforcing active mod parity.
+/// Read, `blake3`-verify, and decode an arbitrary `.cpsave` file path, returning a non-blocking
+/// [`SaveModMismatchWarning`] when `header.active_mods` differs from `local_mods`.
 ///
 /// # Errors
 ///
-/// Returns [`SaveIoError`] if the file is missing, unreadable, corrupt, or mod-mismatched.
+/// Returns [`SaveIoError`] if the file is missing, unreadable, or corrupt.
 pub fn load_save_from_path(
     path: &Path,
     local_mods: &[ModStamp],
-) -> Result<(SaveHeader, SimWorld), SaveIoError> {
+) -> Result<(SaveHeader, SimWorld, Option<SaveModMismatchWarning>), SaveIoError> {
     let bytes = fs::read(path).map_err(|source| {
         if source.kind() == ErrorKind::NotFound {
             SaveIoError::NotFound(path.to_path_buf())
@@ -570,26 +569,33 @@ pub fn load_save_from_path(
     let (header, world) = decode_save(&bytes).map_err(SaveIoError::Decode)?;
     let expected_hash = compute_mod_set_hash(local_mods);
     let found_hash = compute_mod_set_hash(&header.active_mods);
-    if expected_hash != found_hash {
-        return Err(SaveIoError::ModMismatch {
+    let mod_warning = if expected_hash != found_hash {
+        Some(SaveModMismatchWarning {
             expected_hash,
             found_hash,
-        });
-    }
+            message: format!(
+                "Mod mismatch warning: save uses {:02x}{:02x}.. while active mods are {:02x}{:02x}..; economy or gameplay behavior may differ.",
+                found_hash[0], found_hash[1], expected_hash[0], expected_hash[1]
+            ),
+        })
+    } else {
+        None
+    };
 
-    Ok((header, world))
+    Ok((header, world, mod_warning))
 }
 
-/// Read, `blake3`-verify, and decode `<saves_dir>/<slot>.cpsave`, enforcing active mod parity.
+/// Read, `blake3`-verify, and decode `<saves_dir>/<slot>.cpsave`, returning a non-blocking
+/// [`SaveModMismatchWarning`] if `header.active_mods` differs from `local_mods`.
 ///
 /// # Errors
 ///
-/// Returns [`SaveIoError`] if the file is missing, unreadable, corrupt, or mod-mismatched.
+/// Returns [`SaveIoError`] if the file is missing, unreadable, or corrupt.
 pub fn load_slot(
     saves_dir: &Path,
     slot: &SlotName,
     local_mods: &[ModStamp],
-) -> Result<(SaveHeader, SimWorld), SaveIoError> {
+) -> Result<(SaveHeader, SimWorld, Option<SaveModMismatchWarning>), SaveIoError> {
     let path = slot_path(saves_dir, slot)?;
     load_save_from_path(&path, local_mods)
 }
@@ -653,6 +659,7 @@ fn run_autosave(
     sim: Res<LocalSimWorld>,
     saves_root: Option<Res<SavesRootDir>>,
     user_dirs: Option<Res<UserDirs>>,
+    mods: Option<Res<ModRegistry>>,
     mut catalog: ResMut<SaveCatalog>,
     mut toast: ResMut<HudToast>,
 ) {
@@ -672,6 +679,7 @@ fn run_autosave(
     let Ok(slot) = SlotName::new(AUTOSAVE_SLOT_STEM) else {
         return;
     };
+    let active_mods = mods.as_deref().map_or(&[][..], ModRegistry::active_stamps);
 
     match save_world_to_slot(
         &saves_dir,
@@ -679,10 +687,10 @@ fn run_autosave(
         "Autosave",
         sim.world(),
         now_unix_secs(),
-        &[],
+        active_mods,
     ) {
         Ok(entry) => {
-            *catalog = scan_saves_dir(&saves_dir, &[]);
+            *catalog = scan_saves_dir(&saves_dir, active_mods);
             toast.info(format!(
                 "Autosaved {} (Tick {})",
                 entry.header.save_name, entry.header.tick.0
@@ -852,7 +860,8 @@ mod tests {
 
         assert_eq!(e1.path, e2.path);
         assert!(!temp.path().join("slot_a.cpsave.tmp").exists());
-        let (hdr, loaded) = load_slot(temp.path(), &slot, &[]).expect("load overwritten");
+        let (hdr, loaded, warning) = load_slot(temp.path(), &slot, &[]).expect("load overwritten");
+        assert!(warning.is_none());
         assert_eq!(hdr.save_name, "Second");
         assert_eq!(loaded.state_hash(), w2.state_hash());
     }
@@ -898,9 +907,10 @@ mod tests {
         save_world_to_slot(temp.path(), &slot, "Ares Base", &world, 1_700_000_123, &[])
             .expect("save");
 
-        let (hdr, loaded) = load_slot(temp.path(), &slot, &[]).expect("load");
+        let (hdr, loaded, warning) = load_slot(temp.path(), &slot, &[]).expect("load");
         assert_eq!(hdr.save_name, "Ares Base");
         assert_eq!(loaded.state_hash(), world.state_hash());
+        assert!(warning.is_none());
 
         let missing = SlotName::new("missing").expect("slot");
         assert!(matches!(
@@ -917,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn mod_mismatch_slot_is_flagged_and_load_refused() {
+    fn mod_mismatch_slot_flags_warning_without_blocking_load() {
         let temp = TempDirGuard::new("mods");
         let world = sample_world(5, 3);
         let slot = SlotName::new("modded").expect("slot");
@@ -932,11 +942,19 @@ mod tests {
         assert_eq!(catalog.entries.len(), 1);
         assert!(!catalog.entries[0].mod_compatible);
 
-        assert!(matches!(
-            load_slot(temp.path(), &slot, &[]),
-            Err(SaveIoError::ModMismatch { .. })
-        ));
-        assert!(load_slot(temp.path(), &slot, &mods).is_ok());
+        let (_hdr_mismatch, loaded_mismatch, warning) =
+            load_slot(temp.path(), &slot, &[]).expect("mismatched save still loads with warning");
+        assert_eq!(loaded_mismatch.state_hash(), world.state_hash());
+        assert!(
+            warning
+                .as_ref()
+                .is_some_and(|w| w.message.contains("Mod mismatch warning"))
+        );
+
+        let (_hdr_match, loaded_match, no_warning) =
+            load_slot(temp.path(), &slot, &mods).expect("matching mods load cleanly");
+        assert_eq!(loaded_match.state_hash(), world.state_hash());
+        assert!(no_warning.is_none());
     }
 
     #[test]

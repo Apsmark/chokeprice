@@ -7,6 +7,7 @@ use bevy::prelude::*;
 use server_headless::AuthoritativeSimWorld;
 
 use crate::hud::format_milli;
+use crate::mods::ModRegistry;
 use crate::net::{NetSessionState, SessionMode};
 use crate::paths::UserDirs;
 use crate::save_io::{
@@ -14,7 +15,7 @@ use crate::save_io::{
     load_slot, now_unix_secs, resolve_active_saves_dir, save_world_to_slot, scan_saves_dir,
 };
 use crate::sim::{HudToast, LocalSimWorld, PendingCommands};
-use crate::state::{ActiveSessionConfig, AppState, MenuScreen, PlayState, SessionWorldSource};
+use crate::state::{ActiveSessionConfig, AppState, MenuScreen, PlayState};
 use crate::ui::pause_menu::{PauseSubPanel, PauseSubPanelRoot};
 use crate::ui::widgets::{
     ButtonSelected, FocusedField, InputFilter, MenuButton, TextField, menu_button_bundle,
@@ -83,6 +84,7 @@ pub(crate) struct SaveDispatchCtx<'w, 's> {
     session_config: ResMut<'w, ActiveSessionConfig>,
     saves_root: Option<Res<'w, SavesRootDir>>,
     user_dirs: Option<Res<'w, UserDirs>>,
+    mods: Option<Res<'w, ModRegistry>>,
     catalog: ResMut<'w, SaveCatalog>,
     browser_state: ResMut<'w, SaveBrowserState>,
     pause_sub_panel: ResMut<'w, PauseSubPanel>,
@@ -136,25 +138,34 @@ fn reset_browser_state(mut state: ResMut<SaveBrowserState>, mut focused: ResMut<
 pub(crate) fn refresh_catalog_from_env(
     saves_root: Option<&SavesRootDir>,
     user_dirs: Option<&UserDirs>,
+    mods: Option<&ModRegistry>,
     catalog: &mut SaveCatalog,
 ) {
+    let local_mods = mods.map_or(&[][..], ModRegistry::active_stamps);
     if let Some(dir) = resolve_active_saves_dir(saves_root, user_dirs) {
-        *catalog = scan_saves_dir(&dir, &[]);
+        *catalog = scan_saves_dir(&dir, local_mods);
     } else {
         *catalog = SaveCatalog::default();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_load_game_screen(
     mut commands: Commands,
     theme: Res<UiTheme>,
     saves_root: Option<Res<SavesRootDir>>,
     user_dirs: Option<Res<UserDirs>>,
+    mods: Option<Res<ModRegistry>>,
     mut catalog: ResMut<SaveCatalog>,
     mut browser_state: ResMut<SaveBrowserState>,
     toast: Res<HudToast>,
 ) {
-    refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+    refresh_catalog_from_env(
+        saves_root.as_deref(),
+        user_dirs.as_deref(),
+        mods.as_deref(),
+        &mut catalog,
+    );
     *browser_state = SaveBrowserState::default();
 
     commands
@@ -595,7 +606,7 @@ fn spawn_load_slot_row(
                         "Load",
                         load_badge,
                         MenuAction::Saves(SaveMenuAction::LoadSlot(slot_str.clone())),
-                        !entry.mod_compatible,
+                        false,
                         false,
                         px(124.0),
                         theme,
@@ -659,18 +670,29 @@ fn handle_continue_latest_save(ctx: &mut SaveDispatchCtx<'_, '_>) {
         ctx.toast.error("Saves directory is unavailable");
         return;
     };
-    *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+    let local_mods = ctx
+        .mods
+        .as_deref()
+        .map_or(&[][..], ModRegistry::active_stamps);
+    *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
 
     let Some(newest) = ctx.catalog.newest().cloned() else {
         ctx.toast.error("No valid .cpsave files found");
         return;
     };
 
-    match load_slot(&saves_dir, &newest.slot, &[]) {
-        Ok((_header, world)) => {
-            let mut config = ActiveSessionConfig::solo_profile(world.profile().clone());
-            config.world_source = SessionWorldSource::PreloadedWorld(Box::new(world));
+    match load_slot(&saves_dir, &newest.slot, local_mods) {
+        Ok((_header, world, mod_warning)) => {
+            let mut config = ActiveSessionConfig::solo_world(world.profile().clone(), world);
+            config.required_mod_set_hash = ctx
+                .mods
+                .as_deref()
+                .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
             *ctx.session_config = config;
+            if let Some(warning) = mod_warning {
+                warn!("{}", warning.message);
+                ctx.toast.warn(warning.message);
+            }
             ctx.focused.0 = None;
             ctx.next_app_state.set_if_different(AppState::InGame);
         }
@@ -697,17 +719,28 @@ fn handle_load_slot(ctx: &mut SaveDispatchCtx<'_, '_>, slot_raw: &str) {
         }
     };
 
-    match load_slot(&saves_dir, &slot, &[]) {
-        Ok((header, world)) => {
+    let local_mods = ctx
+        .mods
+        .as_deref()
+        .map_or(&[][..], ModRegistry::active_stamps);
+    match load_slot(&saves_dir, &slot, local_mods) {
+        Ok((header, world, mod_warning)) => {
             ctx.browser_state.pending_delete_slot = None;
             ctx.browser_state.pending_overwrite_slot = None;
             ctx.browser_state.status_message = None;
             ctx.focused.0 = None;
 
             if *ctx.app_state.get() == AppState::MainMenu {
-                let mut config = ActiveSessionConfig::solo_profile(world.profile().clone());
-                config.world_source = SessionWorldSource::PreloadedWorld(Box::new(world));
+                let mut config = ActiveSessionConfig::solo_world(world.profile().clone(), world);
+                config.required_mod_set_hash = ctx
+                    .mods
+                    .as_deref()
+                    .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
                 *ctx.session_config = config;
+                if let Some(warning) = mod_warning {
+                    warn!("{}", warning.message);
+                    ctx.toast.warn(warning.message);
+                }
                 ctx.next_app_state.set_if_different(AppState::InGame);
                 return;
             }
@@ -723,8 +756,12 @@ fn handle_load_slot(ctx: &mut SaveDispatchCtx<'_, '_>, slot_raw: &str) {
                 return;
             }
 
-            let mut config = ActiveSessionConfig::solo_profile(world.profile().clone());
-            config.world_source = SessionWorldSource::PreloadedWorld(Box::new(world.clone()));
+            let mut config =
+                ActiveSessionConfig::solo_world(world.profile().clone(), world.clone());
+            config.required_mod_set_hash = ctx
+                .mods
+                .as_deref()
+                .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
             *ctx.session_config = config;
 
             if let Some(ref mut local_sim) = ctx.local_sim {
@@ -738,16 +775,24 @@ fn handle_load_slot(ctx: &mut SaveDispatchCtx<'_, '_>, slot_raw: &str) {
             if let Some(ref mut next_play) = ctx.next_play_state {
                 next_play.set_if_different(PlayState::Running);
             }
-            ctx.toast.info(format!(
-                "Loaded '{}' (Tick {})",
-                header.save_name, header.tick.0
-            ));
+            if let Some(warning) = mod_warning {
+                warn!("{}", warning.message);
+                ctx.toast.warn(format!(
+                    "Loaded '{}' (Tick {}) — {}",
+                    header.save_name, header.tick.0, warning.message
+                ));
+            } else {
+                ctx.toast.info(format!(
+                    "Loaded '{}' (Tick {})",
+                    header.save_name, header.tick.0
+                ));
+            }
         }
         Err(err) => {
             let msg = format!("Failed to load '{slot}': {err}");
             ctx.toast.error(msg.clone());
             ctx.browser_state.status_message = Some((msg, true));
-            *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+            *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
         }
     }
 }
@@ -783,7 +828,11 @@ fn handle_delete_slot(ctx: &mut SaveDispatchCtx<'_, '_>, slot_raw: &str) {
             ctx.toast.error(msg);
         }
     }
-    *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+    let local_mods = ctx
+        .mods
+        .as_deref()
+        .map_or(&[][..], ModRegistry::active_stamps);
+    *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
 }
 
 fn handle_save_from_field(ctx: &mut SaveDispatchCtx<'_, '_>, overwrite_confirmed: bool) {
@@ -832,7 +881,11 @@ fn handle_save_from_field(ctx: &mut SaveDispatchCtx<'_, '_>, overwrite_confirmed
         }
     };
 
-    *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+    let local_mods = ctx
+        .mods
+        .as_deref()
+        .map_or(&[][..], ModRegistry::active_stamps);
+    *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
     if !overwrite_confirmed
         && ctx.catalog.contains_slot(&slot)
         && ctx.browser_state.pending_overwrite_slot.as_deref() != Some(slot.as_str())
@@ -846,10 +899,17 @@ fn handle_save_from_field(ctx: &mut SaveDispatchCtx<'_, '_>, overwrite_confirmed
     }
 
     let display_name = raw_name.trim();
-    match save_world_to_slot(&saves_dir, &slot, display_name, world, now_unix_secs(), &[]) {
+    match save_world_to_slot(
+        &saves_dir,
+        &slot,
+        display_name,
+        world,
+        now_unix_secs(),
+        local_mods,
+    ) {
         Ok(entry) => {
             ctx.browser_state.pending_overwrite_slot = None;
-            *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+            *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
             let msg = format!(
                 "Saved '{}' (Tick {})",
                 entry.header.save_name, entry.header.tick.0
@@ -974,7 +1034,7 @@ mod tests {
     use sim_core::{PlanetProfile, SimWorld};
 
     use crate::save_io::PersistencePlugin;
-    use crate::state::StatePlugin;
+    use crate::state::{SessionWorldSource, StatePlugin};
     use crate::ui::{AssetsRootDir, MenuUiPlugin};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1355,6 +1415,58 @@ mod tests {
         assert_eq!(
             *host_app.world().resource::<PauseSubPanel>(),
             PauseSubPanel::None
+        );
+    }
+
+    #[test]
+    fn save_and_load_records_active_mods_and_warns_non_blocking_on_mismatch() {
+        let temp = TempDirGuard::new("mod_warn_ui");
+        let world = SimWorld::new(sample_profile("mars_mod_warn", "Mars Mod", 13));
+        let mod_stamp = sim_core::ModStamp {
+            id: "test_pack".to_owned(),
+            version: "1.0.0".to_owned(),
+            content_hash: [0x5A; 32],
+        };
+        save_world_to_slot(
+            temp.path(),
+            &SlotName::new("mod_slot").expect("slot"),
+            "Mod Slot",
+            &world,
+            300,
+            std::slice::from_ref(&mod_stamp),
+        )
+        .expect("save with active_mods");
+
+        // Local client has zero active mods, so SaveCatalog flags MOD MISMATCH yet Load still succeeds with Warning toast.
+        let mut app = build_ui_test_app(temp.path(), AppState::MainMenu, SessionMode::Solo);
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::LoadGame));
+        app.update();
+        app.update();
+
+        let catalog = app.world().resource::<SaveCatalog>();
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].header.active_mods, vec![mod_stamp]);
+        assert!(!catalog.entries[0].mod_compatible);
+
+        app.world_mut()
+            .write_message(MenuAction::Saves(SaveMenuAction::LoadSlot(
+                "mod_slot".to_owned(),
+            )));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        let toast = app.world().resource::<HudToast>();
+        assert_eq!(toast.kind, crate::sim::ToastKind::Warning);
+        assert!(
+            toast
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("Mod mismatch warning"))
         );
     }
 }

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use bevy::prelude::*;
 use bevy::state::app::AppExtStates;
 use serde::{Deserialize, Serialize};
-use sim_core::{PlanetProfile, SimWorld, vanilla_mod_set_hash};
+use sim_core::{PlanetProfile, RulesetConfig, SimWorld, vanilla_mod_set_hash};
 
 use crate::net::SessionMode;
 
@@ -60,51 +60,84 @@ pub enum SessionWorldSource {
     PreloadedWorld(Box<SimWorld>),
 }
 
-impl SessionWorldSource {
-    /// Instantiate a fresh [`SimWorld`] from the configured profile or preloaded snapshot.
-    pub fn build_world(&self) -> SimWorld {
-        match self {
-            Self::PlanetProfile(profile) => SimWorld::new(profile.clone()),
-            Self::PreloadedWorld(world) => (**world).clone(),
-        }
-    }
-}
-
 /// Configuration describing the pending or active game session across state transitions.
 #[derive(Resource, Clone, Debug)]
 pub struct ActiveSessionConfig {
     pub mode: SessionMode,
     pub default_profile: PlanetProfile,
     pub world_source: SessionWorldSource,
+    pub ruleset: RulesetConfig,
     pub required_mod_set_hash: [u8; 32],
 }
 
 impl ActiveSessionConfig {
-    /// Build a Solo session configuration backed by a [`PlanetProfile`].
+    /// Instantiate the configured [`SimWorld`] using [`Self::world_source`] and [`Self::ruleset`].
+    #[must_use]
+    pub fn build_world(&self) -> SimWorld {
+        match &self.world_source {
+            SessionWorldSource::PlanetProfile(profile) => {
+                SimWorld::with_ruleset(profile.clone(), self.ruleset)
+            }
+            SessionWorldSource::PreloadedWorld(world) => (**world).clone(),
+        }
+    }
+
+    /// Build a Solo session configuration backed by a [`PlanetProfile`] with vanilla rules.
+    #[cfg(test)]
     pub fn solo_profile(profile: PlanetProfile) -> Self {
+        Self::solo_profile_with_mods(profile, RulesetConfig::vanilla(), vanilla_mod_set_hash())
+    }
+
+    /// Build a Solo session configuration backed by a [`PlanetProfile`] and active mod ruleset/hash.
+    pub fn solo_profile_with_mods(
+        profile: PlanetProfile,
+        ruleset: RulesetConfig,
+        required_mod_set_hash: [u8; 32],
+    ) -> Self {
         Self {
             mode: SessionMode::Solo,
             default_profile: profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(profile),
-            required_mod_set_hash: vanilla_mod_set_hash(),
+            ruleset,
+            required_mod_set_hash,
         }
     }
 
     /// Build a Solo session configuration backed by a preloaded [`SimWorld`] snapshot.
     pub fn solo_world(default_profile: PlanetProfile, world: SimWorld) -> Self {
+        let ruleset = *world.ruleset();
         Self {
             mode: SessionMode::Solo,
             default_profile,
             world_source: SessionWorldSource::PreloadedWorld(Box::new(world)),
+            ruleset,
             required_mod_set_hash: vanilla_mod_set_hash(),
         }
     }
 
-    /// Build a Host-client co-op session configuration backed by a [`PlanetProfile`].
+    /// Build a Host-client co-op session configuration backed by a [`PlanetProfile`] with vanilla rules.
+    #[cfg(test)]
     pub fn host_profile(
         profile: PlanetProfile,
         bind_addr: SocketAddr,
         name: impl Into<String>,
+    ) -> Self {
+        Self::host_profile_with_mods(
+            profile,
+            bind_addr,
+            name,
+            RulesetConfig::vanilla(),
+            vanilla_mod_set_hash(),
+        )
+    }
+
+    /// Build a Host-client co-op session configuration backed by a [`PlanetProfile`] and active mod ruleset/hash.
+    pub fn host_profile_with_mods(
+        profile: PlanetProfile,
+        bind_addr: SocketAddr,
+        name: impl Into<String>,
+        ruleset: RulesetConfig,
+        required_mod_set_hash: [u8; 32],
     ) -> Self {
         Self {
             mode: SessionMode::Host {
@@ -113,7 +146,8 @@ impl ActiveSessionConfig {
             },
             default_profile: profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(profile),
-            required_mod_set_hash: vanilla_mod_set_hash(),
+            ruleset,
+            required_mod_set_hash,
         }
     }
 
@@ -125,6 +159,7 @@ impl ActiveSessionConfig {
         name: impl Into<String>,
         required_mod_set_hash: [u8; 32],
     ) -> Self {
+        let ruleset = *world.ruleset();
         Self {
             mode: SessionMode::Host {
                 bind_addr,
@@ -132,16 +167,35 @@ impl ActiveSessionConfig {
             },
             default_profile,
             world_source: SessionWorldSource::PreloadedWorld(Box::new(world)),
+            ruleset,
             required_mod_set_hash,
         }
     }
 
-    /// Build a Join-client configuration targeting a remote server address.
+    /// Build a Join-client configuration targeting a remote server address with vanilla mod hash.
+    #[cfg(test)]
     pub fn join(
         default_profile: PlanetProfile,
         server_addr: SocketAddr,
         name: impl Into<String>,
         client_id: u64,
+    ) -> Self {
+        Self::join_with_mods(
+            default_profile,
+            server_addr,
+            name,
+            client_id,
+            vanilla_mod_set_hash(),
+        )
+    }
+
+    /// Build a Join-client configuration targeting a remote server address with active mod hash.
+    pub fn join_with_mods(
+        default_profile: PlanetProfile,
+        server_addr: SocketAddr,
+        name: impl Into<String>,
+        client_id: u64,
+        required_mod_set_hash: [u8; 32],
     ) -> Self {
         Self {
             mode: SessionMode::Join {
@@ -151,7 +205,8 @@ impl ActiveSessionConfig {
             },
             default_profile: default_profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(default_profile),
-            required_mod_set_hash: vanilla_mod_set_hash(),
+            ruleset: RulesetConfig::vanilla(),
+            required_mod_set_hash,
         }
     }
 }

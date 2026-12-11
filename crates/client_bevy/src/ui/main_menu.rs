@@ -13,10 +13,14 @@ use bevy::picking::Pickable;
 use bevy::prelude::*;
 use net_protocol::{blake3_hex, sanitize_peer_name};
 use server_headless::check_udp_port_bindable;
-use sim_core::{PlanetProfile, PlayerId, compute_mod_set_hash, vanilla_mod_set_hash};
+use sim_core::{PlanetProfile, PlayerId, compute_mod_set_hash};
 
 use crate::cli::{generate_client_id, resolve_join_server_addr};
 use crate::hud::format_milli;
+use crate::mods::{
+    DevModsDir, ModRegistry, ModValidationStatus, ModsRootDir, resolve_mod_roots,
+    resolve_mods_enabled_file,
+};
 use crate::net::{
     ConnectionFailureNotice, NetShutdownQueries, SessionMode, abort_connecting_to_multiplayer,
     shutdown_active_network_session,
@@ -34,8 +38,9 @@ use crate::ui::widgets::{
     menu_button_bundle, panel_frame_bundle, screen_backdrop_bundle, text_field_bundle,
 };
 use crate::ui::{
-    AssetsRootDir, HostWorldMode, LobbyMenuAction, LobbyTab, MenuAction, MenuLayout, SavesRootDir,
-    UiKeyboardSet, UiSyncSet, UiSystemSet, UiTheme, UnavailableBehavior, menu_toast_banner_bundle,
+    AssetsRootDir, HostWorldMode, LobbyMenuAction, LobbyTab, MenuAction, MenuLayout,
+    ModsMenuAction, SavesRootDir, UiKeyboardSet, UiSyncSet, UiSystemSet, UiTheme,
+    UnavailableBehavior, menu_toast_banner_bundle,
 };
 
 const SEED_FIELD_ID: &str = "new_game_seed";
@@ -59,10 +64,110 @@ pub struct NewGameMenuRoot;
 #[reflect(Component)]
 pub struct AboutMenuRoot;
 
-/// Root marker for navigable Phase 4–6 placeholder screens when enabled in `menus.ron`.
+/// Root marker for the Mod Manager screen (`MenuScreen::Mods`).
 #[derive(Component, Reflect, Default)]
 #[reflect(Component)]
-pub struct PlaceholderScreenRoot;
+pub struct ModsMenuRoot;
+
+/// Scrollable list container holding discovered mod cards inside [`ModsMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct ModsListContainer;
+
+/// Active and draft `mod_set_hash` prefix text inside [`ModsMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct ModsHashText;
+
+/// Inline validation/apply feedback text inside [`ModsMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct ModsStatusText;
+
+/// Uncommitted mod row displayed inside the Mod Manager UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModsDraftEntry {
+    pub id: String,
+    pub folder_name: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub source_label: &'static str,
+    pub status: ModValidationStatus,
+    pub content_hash: [u8; 32],
+    pub enabled: bool,
+}
+
+/// Uncommitted Mod Manager selection & load order edited until **Apply** or **Back**.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct ModsDraft {
+    pub entries: Vec<ModsDraftEntry>,
+    pub status_message: Option<(String, bool)>,
+    pub dirty_list: bool,
+    pub rebuild_panel: bool,
+}
+
+impl ModsDraft {
+    #[must_use]
+    pub fn from_registry(registry: &ModRegistry) -> Self {
+        let entries = registry
+            .discovered()
+            .iter()
+            .map(|entry| {
+                let id = entry.display_id().to_owned();
+                let (author, description) = match &entry.manifest {
+                    Some(m) => (m.author.clone(), m.description.clone()),
+                    None => (String::new(), String::new()),
+                };
+                let enabled = entry.is_valid()
+                    && entry.id().is_some_and(|mod_id| registry.is_enabled(mod_id));
+                ModsDraftEntry {
+                    id,
+                    folder_name: entry.folder_name.clone(),
+                    name: entry.display_name().to_owned(),
+                    version: entry.version().to_owned(),
+                    author,
+                    description,
+                    source_label: entry.source_label,
+                    status: entry.status.clone(),
+                    content_hash: entry.content_hash,
+                    enabled,
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            status_message: None,
+            dirty_list: false,
+            rebuild_panel: false,
+        }
+    }
+
+    #[must_use]
+    pub fn candidate_enabled_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.enabled && e.status.is_valid())
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn preview_mod_set_hash(&self) -> [u8; 32] {
+        let stamps: Vec<sim_core::ModStamp> = self
+            .entries
+            .iter()
+            .filter(|e| e.enabled && e.status.is_valid())
+            .map(|e| sim_core::ModStamp {
+                id: e.id.clone(),
+                version: e.version.clone(),
+                content_hash: e.content_hash,
+            })
+            .collect();
+        compute_mod_set_hash(&stamps)
+    }
+}
 
 /// Selectable planet list button carrying its index in [`NewGameState::planets`].
 #[derive(Component, Reflect, Debug, Clone, Copy)]
@@ -108,6 +213,7 @@ pub(crate) struct MenuDispatchCtx<'w, 's> {
     next_menu_screen: Option<ResMut<'w, NextState<MenuScreen>>>,
     next_play_state: Option<ResMut<'w, NextState<PlayState>>>,
     session_config: ResMut<'w, ActiveSessionConfig>,
+    mods: Option<Res<'w, ModRegistry>>,
     new_game: ResMut<'w, NewGameState>,
     pause_sub_panel: ResMut<'w, PauseSubPanel>,
     focused: ResMut<'w, FocusedField>,
@@ -209,6 +315,7 @@ pub(crate) struct LobbyDispatchCtx<'w, 's> {
     settings: ResMut<'w, UserSettings>,
     user_dirs: Option<Res<'w, UserDirs>>,
     saves_root: Option<Res<'w, SavesRootDir>>,
+    mods: Option<Res<'w, ModRegistry>>,
     catalog: ResMut<'w, SaveCatalog>,
     notice: ResMut<'w, ConnectionFailureNotice>,
     focused: ResMut<'w, FocusedField>,
@@ -216,12 +323,31 @@ pub(crate) struct LobbyDispatchCtx<'w, 's> {
     fields: Query<'w, 's, &'static mut TextField>,
 }
 
+#[derive(SystemParam)]
+pub(crate) struct ModsDispatchCtx<'w> {
+    assets_dir: Res<'w, AssetsRootDir>,
+    theme: ResMut<'w, UiTheme>,
+    session_config: ResMut<'w, ActiveSessionConfig>,
+    mods: ResMut<'w, ModRegistry>,
+    draft: ResMut<'w, ModsDraft>,
+    user_dirs: Option<Res<'w, UserDirs>>,
+    mods_root: Option<Res<'w, ModsRootDir>>,
+    dev_mods: Option<Res<'w, DevModsDir>>,
+    saves_root: Option<Res<'w, SavesRootDir>>,
+    catalog: ResMut<'w, SaveCatalog>,
+    focused: ResMut<'w, FocusedField>,
+    toast: ResMut<'w, HudToast>,
+}
+
 /// Register Main Menu lifecycle systems, `Esc` navigation, and centralized action dispatch.
 pub(crate) fn register_main_menu_plugin(app: &mut App) {
     app.register_type::<MainMenuRoot>()
         .register_type::<NewGameMenuRoot>()
         .register_type::<AboutMenuRoot>()
-        .register_type::<PlaceholderScreenRoot>()
+        .register_type::<ModsMenuRoot>()
+        .register_type::<ModsListContainer>()
+        .register_type::<ModsHashText>()
+        .register_type::<ModsStatusText>()
         .register_type::<MultiplayerMenuRoot>()
         .register_type::<LobbyTabButton>()
         .register_type::<LobbyHostSection>()
@@ -239,13 +365,14 @@ pub(crate) fn register_main_menu_plugin(app: &mut App) {
         .register_type::<SeedValidationText>()
         .init_resource::<NewGameState>()
         .init_resource::<LobbyDraft>()
+        .init_resource::<ModsDraft>()
         .add_systems(OnEnter(MenuScreen::Home), spawn_home_menu)
         .add_systems(OnEnter(MenuScreen::NewGame), spawn_new_game_menu)
         .add_systems(OnExit(MenuScreen::NewGame), clear_menu_focus)
         .add_systems(OnEnter(MenuScreen::Multiplayer), spawn_multiplayer_menu)
         .add_systems(OnExit(MenuScreen::Multiplayer), clear_menu_focus)
         .add_systems(OnEnter(MenuScreen::About), spawn_about_menu)
-        .add_systems(OnEnter(MenuScreen::Mods), spawn_placeholder_screen)
+        .add_systems(OnEnter(MenuScreen::Mods), spawn_mods_menu)
         .add_systems(OnExit(AppState::MainMenu), clear_menu_focus)
         .add_systems(
             Update,
@@ -255,7 +382,11 @@ pub(crate) fn register_main_menu_plugin(app: &mut App) {
         )
         .add_systems(
             Update,
-            (dispatch_menu_actions, dispatch_lobby_actions)
+            (
+                dispatch_menu_actions,
+                dispatch_lobby_actions,
+                dispatch_mods_actions,
+            )
                 .in_set(UiSystemSet::DispatchActions)
                 .run_if(on_message::<MenuAction>),
         )
@@ -264,6 +395,7 @@ pub(crate) fn register_main_menu_plugin(app: &mut App) {
             (
                 sync_new_game_visuals.run_if(in_state(MenuScreen::NewGame)),
                 sync_multiplayer_visuals.run_if(in_state(MenuScreen::Multiplayer)),
+                sync_mods_visuals.run_if(in_state(MenuScreen::Mods)),
             )
                 .in_set(UiSyncSet::DomainState),
         );
@@ -351,6 +483,7 @@ fn spawn_home_menu(
     layout: Res<MenuLayout>,
     saves_root: Option<Res<SavesRootDir>>,
     user_dirs: Option<Res<UserDirs>>,
+    mods: Option<Res<ModRegistry>>,
     mut catalog: ResMut<SaveCatalog>,
     mut notice: ResMut<ConnectionFailureNotice>,
     mut lobby: ResMut<LobbyDraft>,
@@ -358,7 +491,12 @@ fn spawn_home_menu(
 ) {
     notice.0 = None;
     lobby.status_error = None;
-    refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+    refresh_catalog_from_env(
+        saves_root.as_deref(),
+        user_dirs.as_deref(),
+        mods.as_deref(),
+        &mut catalog,
+    );
     let latest_save = catalog.newest().map(|e| (&e.path, &e.header));
     let saves_exist = catalog.has_saves();
     let footer_copy = match &latest_save {
@@ -468,10 +606,18 @@ fn spawn_new_game_menu(
     theme: Res<UiTheme>,
     assets_dir: Res<AssetsRootDir>,
     session_config: Res<ActiveSessionConfig>,
+    mods: Option<Res<ModRegistry>>,
     mut new_game: ResMut<NewGameState>,
 ) {
-    new_game.planets =
-        discover_planets_with_mod_dirs(&assets_dir.0, &[], &session_config.default_profile);
+    let mod_planet_dirs = mods
+        .as_deref()
+        .map(ModRegistry::planet_dirs)
+        .unwrap_or_default();
+    new_game.planets = discover_planets_with_mod_dirs(
+        &assets_dir.0,
+        &mod_planet_dirs,
+        &session_config.default_profile,
+    );
     new_game.selected_idx = 0;
     new_game.seed_error = None;
 
@@ -678,6 +824,7 @@ fn spawn_multiplayer_menu(
     assets_dir: Res<AssetsRootDir>,
     saves_root: Option<Res<SavesRootDir>>,
     user_dirs: Option<Res<UserDirs>>,
+    mods: Option<Res<ModRegistry>>,
     session_config: Res<ActiveSessionConfig>,
     settings: Res<UserSettings>,
     mut catalog: ResMut<SaveCatalog>,
@@ -685,9 +832,21 @@ fn spawn_multiplayer_menu(
     mut notice: ResMut<ConnectionFailureNotice>,
     toast: Res<HudToast>,
 ) {
-    refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
-    lobby.planets =
-        discover_planets_with_mod_dirs(&assets_dir.0, &[], &session_config.default_profile);
+    refresh_catalog_from_env(
+        saves_root.as_deref(),
+        user_dirs.as_deref(),
+        mods.as_deref(),
+        &mut catalog,
+    );
+    let mod_planet_dirs = mods
+        .as_deref()
+        .map(ModRegistry::planet_dirs)
+        .unwrap_or_default();
+    lobby.planets = discover_planets_with_mod_dirs(
+        &assets_dir.0,
+        &mod_planet_dirs,
+        &session_config.default_profile,
+    );
     if lobby.selected_planet_idx >= lobby.planets.len() {
         lobby.selected_planet_idx = 0;
     }
@@ -711,7 +870,10 @@ fn spawn_multiplayer_menu(
 
     let selected_planet = &lobby.planets[lobby.selected_planet_idx];
     let initial_stats = format_planet_stats(selected_planet);
-    let mod_hash_hex = blake3_hex(&vanilla_mod_set_hash());
+    let active_mod_hash = mods
+        .as_deref()
+        .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
+    let mod_hash_hex = blake3_hex(&active_mod_hash);
     let (err_display, err_vis, err_text) = match &lobby.status_error {
         Some(msg) => (Display::Flex, Visibility::Visible, format!("! {msg}")),
         None => (Display::None, Visibility::Hidden, String::new()),
@@ -1116,7 +1278,7 @@ fn spawn_multiplayer_menu(
                                                 MenuAction::Lobby(
                                                     LobbyMenuAction::SelectHostSave(idx),
                                                 ),
-                                                !entry.mod_compatible,
+                                                false,
                                                 idx == lobby.selected_save_idx,
                                                 percent(100),
                                                 &theme,
@@ -1419,61 +1581,534 @@ fn spawn_about_menu(mut commands: Commands, theme: Res<UiTheme>) {
         });
 }
 
-fn spawn_placeholder_screen(
+#[allow(clippy::too_many_arguments)]
+fn spawn_mods_menu(
     mut commands: Commands,
-    screen: Res<State<MenuScreen>>,
     theme: Res<UiTheme>,
+    assets_dir: Res<AssetsRootDir>,
+    mods_root: Option<Res<ModsRootDir>>,
+    user_dirs: Option<Res<UserDirs>>,
+    dev_mods: Option<Res<DevModsDir>>,
+    mut mod_registry: ResMut<ModRegistry>,
+    mut draft: ResMut<ModsDraft>,
+    toast: Res<HudToast>,
 ) {
-    let active = *screen.get();
-    let (heading, summary) = match active {
-        MenuScreen::Multiplayer => (
-            "MULTIPLAYER",
-            "Host / Join co-op lobby UI arrives in Phase 5.",
-        ),
-        MenuScreen::Mods => (
-            "MOD MANAGER",
-            "RON mod load-order and mod_set_hash browser arrive in Phase 6.",
-        ),
-        MenuScreen::Home
-        | MenuScreen::NewGame
-        | MenuScreen::LoadGame
-        | MenuScreen::Settings
-        | MenuScreen::About => return,
-    };
+    let roots = resolve_mod_roots(
+        mods_root.as_deref(),
+        user_dirs.as_deref(),
+        dev_mods.as_deref(),
+    );
+    let _ = mod_registry.rescan(&assets_dir.0, &roots);
+    *draft = ModsDraft::from_registry(&mod_registry);
+    if !mod_registry.last_warnings().is_empty() {
+        draft.status_message = Some((mod_registry.last_warnings().join(" | "), false));
+    }
 
     commands
         .spawn((
-            screen_backdrop_bundle("PlaceholderScreenRoot", &theme, false, None),
-            PlaceholderScreenRoot,
-            DespawnOnExit(active),
+            screen_backdrop_bundle("ModsMenuRoot", &theme, false, None),
+            ModsMenuRoot,
+            DespawnOnExit(MenuScreen::Mods),
         ))
         .with_children(|root| {
-            root.spawn(panel_frame_bundle("PlaceholderPanel", &theme, 500.0, 14.0))
-                .with_children(|panel| {
-                    panel.spawn((
-                        Text::new(heading),
-                        theme.text_font(theme.font_size_heading_px),
-                        TextColor(theme.text_title.to_color()),
-                        Pickable::IGNORE,
-                    ));
-                    panel.spawn((
-                        Text::new(summary),
-                        theme.text_font(theme.font_size_body_px),
-                        TextColor(theme.text_secondary.to_color()),
-                        Pickable::IGNORE,
-                    ));
-                    panel.spawn(menu_button_bundle(
-                        "PlaceholderBackBtn".to_owned(),
+            populate_mods_menu_panel(root, &theme, &mod_registry, &draft, &toast);
+        });
+}
+
+fn populate_mods_menu_panel(
+    root: &mut ChildSpawnerCommands,
+    theme: &UiTheme,
+    mod_registry: &ModRegistry,
+    draft: &ModsDraft,
+    toast: &HudToast,
+) {
+    let hash_summary = format_mods_hash_line(mod_registry, draft);
+    let (status_display, status_vis, status_text, status_color) = match &draft.status_message {
+        Some((msg, is_err)) => (
+            Display::Flex,
+            Visibility::Visible,
+            msg.clone(),
+            if *is_err {
+                theme.accent_danger.to_color()
+            } else {
+                theme.accent_ok.to_color()
+            },
+        ),
+        None => (
+            Display::None,
+            Visibility::Hidden,
+            String::new(),
+            theme.accent_amber.to_color(),
+        ),
+    };
+
+    root.spawn(panel_frame_bundle("ModsPanel", theme, 820.0, 10.0))
+        .with_children(|panel| {
+            panel.spawn((
+                Name::new("ModsTitle"),
+                Text::new("MOD MANAGER"),
+                theme.text_font(theme.font_size_heading_px),
+                TextColor(theme.text_title.to_color()),
+                Pickable::IGNORE,
+            ));
+            panel.spawn((
+                Name::new("ModsSubtitle"),
+                Text::new(
+                    "Enable, disable, and reorder RON data packs. Changes take effect on Apply.",
+                ),
+                theme.text_font(theme.font_size_small_px),
+                TextColor(theme.text_secondary.to_color()),
+                Pickable::IGNORE,
+            ));
+            panel.spawn(menu_toast_banner_bundle(theme, toast));
+            panel.spawn((
+                Name::new("ModsHashText"),
+                ModsHashText,
+                Text::new(hash_summary),
+                theme.text_font(theme.font_size_small_px),
+                TextColor(theme.accent_amber.to_color()),
+                Pickable::IGNORE,
+            ));
+            panel.spawn((
+                Name::new("ModsStatusText"),
+                ModsStatusText,
+                status_vis,
+                Node {
+                    display: status_display,
+                    ..default()
+                },
+                Text::new(status_text),
+                theme.text_font(theme.font_size_small_px),
+                TextColor(status_color),
+                Pickable::IGNORE,
+            ));
+            panel
+                .spawn((
+                    Name::new("ModsListContainer"),
+                    ModsListContainer,
+                    Node {
+                        width: percent(100),
+                        max_height: px(360.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(8.0),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|list| {
+                    populate_mods_list_children(list, mod_registry, draft, theme);
+                });
+
+            panel
+                .spawn(Node {
+                    width: percent(100),
+                    margin: UiRect::top(px(4.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10.0),
+                    ..default()
+                })
+                .with_children(|footer| {
+                    footer.spawn(menu_button_bundle(
+                        "ModsBackBtn".to_owned(),
                         "Back",
                         Some("ESC"),
                         MenuAction::OpenScreen(MenuScreen::Home),
                         false,
                         false,
-                        px(160.0),
-                        &theme,
+                        px(150.0),
+                        theme,
                     ));
+                    footer
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: px(10.0),
+                            ..default()
+                        })
+                        .with_children(|right_btns| {
+                            right_btns.spawn(menu_button_bundle(
+                                "ModsRefreshBtn".to_owned(),
+                                "Refresh",
+                                None,
+                                MenuAction::Mods(ModsMenuAction::Refresh),
+                                false,
+                                false,
+                                px(140.0),
+                                theme,
+                            ));
+                            right_btns.spawn(menu_button_bundle(
+                                "ModsApplyBtn".to_owned(),
+                                "Apply Mods",
+                                None,
+                                MenuAction::Mods(ModsMenuAction::Apply),
+                                false,
+                                true,
+                                px(180.0),
+                                theme,
+                            ));
+                        });
                 });
         });
+}
+
+fn format_mods_hash_line(mod_registry: &ModRegistry, draft: &ModsDraft) -> String {
+    let active_hex = blake3_hex(&mod_registry.mod_set_hash());
+    let draft_hash = draft.preview_mod_set_hash();
+    let draft_hex = blake3_hex(&draft_hash);
+    if draft_hash == mod_registry.mod_set_hash() {
+        format!(
+            "Active mod_set_hash: {}  ({} enabled)",
+            &active_hex[..12],
+            mod_registry.enabled_order().len()
+        )
+    } else {
+        format!(
+            "Active mod_set_hash: {}  |  Pending draft: {} (click Apply)",
+            &active_hex[..12],
+            &draft_hex[..12]
+        )
+    }
+}
+
+fn populate_mods_list_children(
+    list: &mut ChildSpawnerCommands,
+    mod_registry: &ModRegistry,
+    draft: &ModsDraft,
+    theme: &UiTheme,
+) {
+    if draft.entries.is_empty() {
+        list.spawn((
+            Name::new("ModsEmptyNotice"),
+            Text::new(
+                "No mods discovered. Place mod folders containing mod.ron in your mods directory.",
+            ),
+            theme.text_font(theme.font_size_body_px),
+            TextColor(theme.text_muted.to_color()),
+            Pickable::IGNORE,
+        ));
+        return;
+    }
+
+    let total = draft.entries.len();
+    for (idx, entry) in draft.entries.iter().enumerate() {
+        let is_valid = entry.status.is_valid();
+        let is_applied = is_valid && mod_registry.is_enabled(&entry.id);
+        let status_badge = match &entry.status {
+            ModValidationStatus::Valid if is_applied => "ACTIVE",
+            ModValidationStatus::Valid => "VALID",
+            ModValidationStatus::Invalid(_) => "INVALID",
+        };
+        let status_color = match &entry.status {
+            ModValidationStatus::Valid if is_applied => theme.accent_ok.to_color(),
+            ModValidationStatus::Valid => theme.text_secondary.to_color(),
+            ModValidationStatus::Invalid(_) => theme.accent_danger.to_color(),
+        };
+        let author_label = if entry.author.trim().is_empty() {
+            "Unknown"
+        } else {
+            entry.author.as_str()
+        };
+        let title_line = format!(
+            "{}  v{}  by {}  [{} | {}]",
+            entry.name, entry.version, author_label, entry.source_label, status_badge
+        );
+        let detail_line = match &entry.status {
+            ModValidationStatus::Valid if entry.description.trim().is_empty() => {
+                format!("ID: {}", entry.id)
+            }
+            ModValidationStatus::Valid => format!("{} ({})", entry.description, entry.id),
+            ModValidationStatus::Invalid(err) => format!("Broken mod: {err}"),
+        };
+        let detail_color = if is_valid {
+            theme.text_muted.to_color()
+        } else {
+            theme.accent_danger.to_color()
+        };
+
+        list.spawn((
+            Name::new(format!("ModRow_{}", entry.folder_name)),
+            Node {
+                width: percent(100),
+                padding: UiRect::axes(px(12.0), px(8.0)),
+                border: UiRect::all(px(theme.border_width_px)),
+                border_radius: BorderRadius::all(CornerRadius::circular(
+                    px(theme.corner_radius_px),
+                )),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(10.0),
+                ..default()
+            },
+            BackgroundColor(if entry.enabled {
+                theme.card_selected_bg.to_color()
+            } else {
+                theme.card_bg.to_color()
+            }),
+            BorderColor::all(if !is_valid {
+                theme.accent_danger.to_color()
+            } else if entry.enabled {
+                theme.card_selected_border.to_color()
+            } else {
+                theme.button_border.to_color()
+            }),
+            Pickable::IGNORE,
+            children![
+                (
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(3.0),
+                        flex_shrink: 1.0,
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                    children![
+                        (
+                            Text::new(title_line),
+                            theme.text_font(theme.font_size_body_px),
+                            TextColor(status_color),
+                            Pickable::IGNORE,
+                        ),
+                        (
+                            Text::new(detail_line),
+                            theme.text_font(theme.font_size_small_px),
+                            TextColor(detail_color),
+                            Pickable::IGNORE,
+                        ),
+                    ],
+                ),
+                (
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                    children![
+                        menu_button_bundle(
+                            format!("ModToggleBtn_{}", entry.id),
+                            if entry.enabled { "Enabled" } else { "Disabled" },
+                            None,
+                            MenuAction::Mods(ModsMenuAction::ToggleMod(entry.id.clone())),
+                            !is_valid,
+                            entry.enabled,
+                            px(108.0),
+                            theme,
+                        ),
+                        menu_button_bundle(
+                            format!("ModUpBtn_{}", entry.id),
+                            "Up",
+                            None,
+                            MenuAction::Mods(ModsMenuAction::MoveUp(entry.id.clone())),
+                            idx == 0,
+                            false,
+                            px(64.0),
+                            theme,
+                        ),
+                        menu_button_bundle(
+                            format!("ModDownBtn_{}", entry.id),
+                            "Down",
+                            None,
+                            MenuAction::Mods(ModsMenuAction::MoveDown(entry.id.clone())),
+                            idx + 1 >= total,
+                            false,
+                            px(76.0),
+                            theme,
+                        ),
+                    ],
+                ),
+            ],
+        ));
+    }
+}
+
+fn dispatch_mods_actions(mut actions: MessageReader<MenuAction>, mut ctx: ModsDispatchCtx<'_>) {
+    for action in actions.read() {
+        let MenuAction::Mods(mods_action) = action else {
+            continue;
+        };
+        ctx.focused.0 = None;
+        match mods_action {
+            ModsMenuAction::ToggleMod(id) => {
+                if let Some(entry) = ctx.draft.entries.iter_mut().find(|e| e.id == *id) {
+                    if !entry.status.is_valid() {
+                        let err = format!(
+                            "Cannot enable invalid mod '{}': {}",
+                            entry.name,
+                            entry.status.error().unwrap_or("invalid manifest")
+                        );
+                        ctx.draft.status_message = Some((err.clone(), true));
+                        ctx.toast.error(err);
+                    } else {
+                        entry.enabled = !entry.enabled;
+                        ctx.draft.status_message = None;
+                        ctx.draft.dirty_list = true;
+                    }
+                }
+            }
+            ModsMenuAction::MoveUp(id) => {
+                if let Some(idx) = ctx.draft.entries.iter().position(|e| e.id == *id)
+                    && idx > 0
+                {
+                    ctx.draft.entries.swap(idx, idx - 1);
+                    ctx.draft.status_message = None;
+                    ctx.draft.dirty_list = true;
+                }
+            }
+            ModsMenuAction::MoveDown(id) => {
+                if let Some(idx) = ctx.draft.entries.iter().position(|e| e.id == *id)
+                    && idx + 1 < ctx.draft.entries.len()
+                {
+                    ctx.draft.entries.swap(idx, idx + 1);
+                    ctx.draft.status_message = None;
+                    ctx.draft.dirty_list = true;
+                }
+            }
+            ModsMenuAction::Refresh => {
+                let roots = resolve_mod_roots(
+                    ctx.mods_root.as_deref(),
+                    ctx.user_dirs.as_deref(),
+                    ctx.dev_mods.as_deref(),
+                );
+                let new_theme = ctx.mods.rescan(&ctx.assets_dir.0, &roots);
+                *ctx.theme = new_theme;
+                ctx.session_config.ruleset = ctx.mods.merged_ruleset();
+                ctx.session_config.required_mod_set_hash = ctx.mods.mod_set_hash();
+                refresh_catalog_from_env(
+                    ctx.saves_root.as_deref(),
+                    ctx.user_dirs.as_deref(),
+                    Some(&ctx.mods),
+                    &mut ctx.catalog,
+                );
+                *ctx.draft = ModsDraft::from_registry(&ctx.mods);
+                ctx.draft.status_message = Some(("Rescanned mod directories.".to_owned(), false));
+                ctx.draft.rebuild_panel = true;
+            }
+            ModsMenuAction::Apply => {
+                let candidate_order = ctx.draft.candidate_enabled_ids();
+                let enabled_file = resolve_mods_enabled_file(ctx.user_dirs.as_deref());
+                match ctx.mods.apply_selection(
+                    candidate_order,
+                    &ctx.assets_dir.0,
+                    enabled_file.as_deref(),
+                ) {
+                    Ok(new_theme) => {
+                        *ctx.theme = new_theme;
+                        ctx.session_config.ruleset = ctx.mods.merged_ruleset();
+                        ctx.session_config.required_mod_set_hash = ctx.mods.mod_set_hash();
+                        refresh_catalog_from_env(
+                            ctx.saves_root.as_deref(),
+                            ctx.user_dirs.as_deref(),
+                            Some(&ctx.mods),
+                            &mut ctx.catalog,
+                        );
+                        *ctx.draft = ModsDraft::from_registry(&ctx.mods);
+                        let msg = format!(
+                            "Applied {} mod(s) | mod_set_hash {}",
+                            ctx.mods.enabled_order().len(),
+                            &blake3_hex(&ctx.mods.mod_set_hash())[..12]
+                        );
+                        ctx.draft.status_message = Some((msg.clone(), false));
+                        ctx.draft.rebuild_panel = true;
+                        ctx.toast.info(msg);
+                    }
+                    Err(err) => {
+                        ctx.draft.status_message = Some((err.clone(), true));
+                        ctx.toast.error(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+type ModsHashTextFilter = (
+    With<ModsHashText>,
+    Without<ModsStatusText>,
+    Without<TextFieldValueText>,
+);
+type ModsStatusTextFilter = (
+    With<ModsStatusText>,
+    Without<ModsHashText>,
+    Without<TextFieldValueText>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn sync_mods_visuals(
+    mut commands: Commands,
+    mut draft: ResMut<ModsDraft>,
+    mod_registry: Res<ModRegistry>,
+    theme: Res<UiTheme>,
+    toast: Res<HudToast>,
+    roots_q: Query<(Entity, Option<&Children>), With<ModsMenuRoot>>,
+    containers_q: Query<(Entity, Option<&Children>), With<ModsListContainer>>,
+    mut hash_q: Query<&mut Text, ModsHashTextFilter>,
+    mut status_q: Query<
+        (&mut Node, &mut Text, &mut TextColor, &mut Visibility),
+        ModsStatusTextFilter,
+    >,
+) {
+    if !draft.is_changed() && !mod_registry.is_changed() {
+        return;
+    }
+
+    if draft.rebuild_panel {
+        draft.rebuild_panel = false;
+        draft.dirty_list = false;
+        for (root_entity, children) in &roots_q {
+            if let Some(children) = children {
+                for child in children.iter() {
+                    commands.entity(child).try_despawn();
+                }
+            }
+            commands.entity(root_entity).with_children(|root| {
+                populate_mods_menu_panel(root, &theme, &mod_registry, &draft, &toast);
+            });
+        }
+        return;
+    }
+
+    if draft.dirty_list {
+        draft.dirty_list = false;
+        for (entity, children) in &containers_q {
+            if let Some(children) = children {
+                for child in children.iter() {
+                    commands.entity(child).try_despawn();
+                }
+            }
+            commands.entity(entity).with_children(|list| {
+                populate_mods_list_children(list, &mod_registry, &draft, &theme);
+            });
+        }
+    }
+
+    let hash_summary = format_mods_hash_line(&mod_registry, &draft);
+    for mut text in &mut hash_q {
+        **text = hash_summary.clone();
+    }
+
+    for (mut node, mut text, mut color, mut vis) in &mut status_q {
+        match &draft.status_message {
+            Some((msg, is_err)) => {
+                node.display = Display::Flex;
+                **text = msg.clone();
+                color.0 = if *is_err {
+                    theme.accent_danger.to_color()
+                } else {
+                    theme.accent_ok.to_color()
+                };
+                *vis = Visibility::Visible;
+            }
+            None => {
+                node.display = Display::None;
+                text.clear();
+                *vis = Visibility::Hidden;
+            }
+        }
+    }
 }
 
 fn handle_main_menu_escape(
@@ -1503,7 +2138,8 @@ fn dispatch_menu_actions(
             MenuAction::ContinueLatestSave
             | MenuAction::Saves(_)
             | MenuAction::Settings(_)
-            | MenuAction::Lobby(_) => {}
+            | MenuAction::Lobby(_)
+            | MenuAction::Mods(_) => {}
             MenuAction::OpenScreen(screen) => {
                 ctx.focused.0 = None;
                 if *ctx.app_state.get() == AppState::MainMenu
@@ -1599,7 +2235,15 @@ fn handle_start_solo_game(ctx: &mut MenuDispatchCtx<'_, '_>) {
 
     ctx.new_game.seed_error = None;
     ctx.focused.0 = None;
-    *ctx.session_config = ActiveSessionConfig::solo_profile(profile);
+    let ruleset = ctx.mods.as_deref().map_or_else(
+        sim_core::RulesetConfig::vanilla,
+        ModRegistry::merged_ruleset,
+    );
+    let mod_hash = ctx
+        .mods
+        .as_deref()
+        .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
+    *ctx.session_config = ActiveSessionConfig::solo_profile_with_mods(profile, ruleset, mod_hash);
     ctx.next_app_state.set_if_different(AppState::InGame);
 }
 
@@ -1746,7 +2390,21 @@ fn handle_start_host(ctx: &mut LobbyDispatchCtx<'_, '_>) {
                 return;
             }
             let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-            ActiveSessionConfig::host_profile(profile, bind_addr, clean_name.clone())
+            let ruleset = ctx.mods.as_deref().map_or_else(
+                sim_core::RulesetConfig::vanilla,
+                ModRegistry::merged_ruleset,
+            );
+            let mod_hash = ctx
+                .mods
+                .as_deref()
+                .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
+            ActiveSessionConfig::host_profile_with_mods(
+                profile,
+                bind_addr,
+                clean_name.clone(),
+                ruleset,
+                mod_hash,
+            )
         }
         HostWorldMode::SavedSlot => {
             let Some(saves_dir) =
@@ -1764,9 +2422,17 @@ fn handle_start_host(ctx: &mut LobbyDispatchCtx<'_, '_>) {
                 set_lobby_error(ctx, "Select a valid .cpsave slot before hosting");
                 return;
             };
-            match load_slot(&saves_dir, &entry.slot, &[]) {
-                Ok((header, world)) => {
+            let local_mods = ctx
+                .mods
+                .as_deref()
+                .map_or(&[][..], ModRegistry::active_stamps);
+            match load_slot(&saves_dir, &entry.slot, local_mods) {
+                Ok((header, world, mod_warning)) => {
                     let mod_hash = compute_mod_set_hash(&header.active_mods);
+                    if let Some(warning) = mod_warning {
+                        warn!("{}", warning.message);
+                        ctx.toast.warn(warning.message);
+                    }
                     let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
                     ActiveSessionConfig::host_world(
                         world.profile().clone(),
@@ -1777,7 +2443,7 @@ fn handle_start_host(ctx: &mut LobbyDispatchCtx<'_, '_>) {
                     )
                 }
                 Err(err) => {
-                    *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+                    *ctx.catalog = scan_saves_dir(&saves_dir, local_mods);
                     set_lobby_error(ctx, format!("Failed to load '{}': {err}", entry.slot));
                     return;
                 }
@@ -1832,11 +2498,16 @@ fn handle_start_join(ctx: &mut LobbyDispatchCtx<'_, '_>) {
     ctx.notice.0 = None;
     ctx.focused.0 = None;
     let default_profile = ctx.session_config.default_profile.clone();
-    *ctx.session_config = ActiveSessionConfig::join(
+    let mod_hash = ctx
+        .mods
+        .as_deref()
+        .map_or_else(sim_core::vanilla_mod_set_hash, ModRegistry::mod_set_hash);
+    *ctx.session_config = ActiveSessionConfig::join_with_mods(
         default_profile,
         server_addr,
         clean_name,
         generate_client_id(),
+        mod_hash,
     );
     ctx.next_app_state.set_if_different(AppState::Connecting);
 }
@@ -2744,6 +3415,230 @@ mod tests {
         let reloaded = UserSettings::load_or_default(&user_dirs.settings_file());
         assert_eq!(reloaded.multiplayer.player_name, "RemoteMiner");
         assert_eq!(reloaded.multiplayer.last_join_addr, "127.0.0.1:5432");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn mods_screen_lists_valid_and_broken_mods_prevents_enabling_invalid() {
+        let temp_root = test_temp_dir("mods_invalid_ui");
+        let mods_dir = temp_root.join("mods");
+        fs::create_dir_all(mods_dir.join("good_mod")).expect("good_mod dir");
+        fs::write(
+            mods_dir.join("good_mod/mod.ron"),
+            r#"(
+                id: "good_mod",
+                name: "Good Mod",
+                version: "1.0.0",
+                author: "Apsmark",
+                description: "Clean pack.",
+            )"#,
+        )
+        .expect("good mod.ron");
+        fs::create_dir_all(mods_dir.join("bad_ron")).expect("bad_ron dir");
+        fs::write(mods_dir.join("bad_ron/mod.ron"), "((( broken").expect("bad mod.ron");
+        fs::create_dir_all(mods_dir.join("missing_dep")).expect("missing_dep dir");
+        fs::write(
+            mods_dir.join("missing_dep/mod.ron"),
+            r#"(
+                id: "missing_dep",
+                name: "Missing Dep",
+                version: "1.0.0",
+                dependencies: ["nonexistent_mod"],
+            )"#,
+        )
+        .expect("missing_dep mod.ron");
+
+        let mut app = build_lobby_test_app(&temp_root, UserSettings::default());
+        app.insert_resource(ModsRootDir(mods_dir));
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Mods));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<MenuScreen>>().get(),
+            &MenuScreen::Mods
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<(), With<ModsMenuRoot>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        let draft = app.world().resource::<ModsDraft>();
+        assert_eq!(draft.entries.len(), 3);
+        assert!(
+            draft
+                .entries
+                .iter()
+                .any(|e| e.id == "good_mod" && e.status.is_valid())
+        );
+        assert!(
+            draft
+                .entries
+                .iter()
+                .any(|e| e.id == "missing_dep" && !e.status.is_valid())
+        );
+        assert!(
+            draft
+                .entries
+                .iter()
+                .any(|e| e.folder_name == "bad_ron" && !e.status.is_valid())
+        );
+
+        // Attempting to toggle an invalid mod is rejected without enabling it.
+        app.world_mut()
+            .write_message(MenuAction::Mods(ModsMenuAction::ToggleMod(
+                "missing_dep".to_owned(),
+            )));
+        app.update();
+
+        let draft = app.world().resource::<ModsDraft>();
+        let missing_entry = draft
+            .entries
+            .iter()
+            .find(|e| e.id == "missing_dep")
+            .expect("missing_dep row");
+        assert!(!missing_entry.enabled);
+        assert!(
+            draft
+                .status_message
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains("Cannot enable"))
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn mods_screen_reorders_toggles_applies_theme_and_updates_hash() {
+        let temp_root = test_temp_dir("mods_apply_ui");
+        let mods_dir = temp_root.join("mods");
+        let planets_dir = temp_root.join("planets");
+        fs::create_dir_all(&planets_dir).expect("core planets dir");
+        fs::write(
+            planets_dir.join("mars_prototype.ron"),
+            r#"(
+                id: "mars_prototype",
+                name: "Mars Core",
+                seed: 10,
+                width: 32,
+                height: 32,
+                iron_density_milli: 1000,
+                silicon_density_milli: 800,
+                solar_efficiency_milli: 900,
+                starting_credits_milli: 2000000,
+            )"#,
+        )
+        .expect("core planet");
+
+        let mod_a = mods_dir.join("alpha_pack");
+        fs::create_dir_all(mod_a.join("planets")).expect("alpha planets");
+        fs::create_dir_all(mod_a.join("ui")).expect("alpha ui");
+        fs::write(
+            mod_a.join("mod.ron"),
+            r#"(id: "alpha_pack", name: "Alpha Pack", version: "1.0.0", author: "Dev")"#,
+        )
+        .expect("alpha mod.ron");
+        fs::write(
+            mod_a.join("economy.ron"),
+            "(cost_conduit_milli: 2_000, alloy_price_milli: 25_000)",
+        )
+        .expect("alpha economy.ron");
+        fs::write(mod_a.join("ui/theme.ron"), "(corner_radius_px: 11.0)").expect("alpha theme.ron");
+        fs::write(
+            mod_a.join("planets/titan_mod.ron"),
+            r#"(
+                id: "titan_mod",
+                name: "Titan Colony",
+                seed: 555,
+                width: 32,
+                height: 32,
+                iron_density_milli: 900,
+                silicon_density_milli: 1100,
+                solar_efficiency_milli: 400,
+                starting_credits_milli: 2500000,
+            )"#,
+        )
+        .expect("titan planet");
+
+        let mod_b = mods_dir.join("beta_pack");
+        fs::create_dir_all(mod_b.join("ui")).expect("beta ui");
+        fs::write(
+            mod_b.join("mod.ron"),
+            r#"(id: "beta_pack", name: "Beta Pack", version: "0.2.0")"#,
+        )
+        .expect("beta mod.ron");
+        fs::write(mod_b.join("economy.ron"), "(alloy_price_milli: 40_000)")
+            .expect("beta economy.ron");
+        fs::write(mod_b.join("ui/theme.ron"), "(corner_radius_px: 4.0)").expect("beta theme.ron");
+
+        let mut app = build_lobby_test_app(&temp_root, UserSettings::default());
+        app.insert_resource(ModsRootDir(mods_dir));
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Mods));
+        app.update();
+        app.update();
+
+        // Enable both mods and move beta_pack above alpha_pack.
+        app.world_mut()
+            .write_message(MenuAction::Mods(ModsMenuAction::ToggleMod(
+                "alpha_pack".to_owned(),
+            )));
+        app.world_mut()
+            .write_message(MenuAction::Mods(ModsMenuAction::ToggleMod(
+                "beta_pack".to_owned(),
+            )));
+        app.world_mut()
+            .write_message(MenuAction::Mods(ModsMenuAction::MoveUp(
+                "beta_pack".to_owned(),
+            )));
+        app.update();
+
+        // Apply mods: persists mods_enabled.ron, layers economy + theme, updates hash.
+        app.world_mut()
+            .write_message(MenuAction::Mods(ModsMenuAction::Apply));
+        app.update();
+        app.update();
+
+        let registry = app.world().resource::<ModRegistry>();
+        assert_eq!(registry.enabled_order(), &["beta_pack", "alpha_pack"]);
+        assert_ne!(registry.mod_set_hash(), sim_core::vanilla_mod_set_hash());
+        assert_eq!(registry.merged_ruleset().cost_conduit_milli, 2_000);
+        // alpha_pack is second in load order so its alloy_price_milli (25_000) & corner_radius_px (11.0) win.
+        assert_eq!(registry.merged_ruleset().alloy_price_milli, 25_000);
+        assert!((app.world().resource::<UiTheme>().corner_radius_px - 11.0).abs() < f32::EPSILON);
+
+        let user_dirs = app.world().resource::<UserDirs>().clone();
+        let (persisted, warning) =
+            crate::mods::EnabledModsConfig::load_or_default(&user_dirs.mods_enabled_file());
+        assert!(warning.is_none());
+        assert_eq!(persisted.enabled, vec!["beta_pack", "alpha_pack"]);
+
+        // Entering NewGame discovers the enabled mod's planet and launches with merged ruleset.
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::NewGame));
+        app.update();
+        app.update();
+
+        let new_game = app.world().resource::<NewGameState>();
+        assert_eq!(new_game.planets.len(), 2);
+        assert!(new_game.planets.iter().any(|p| p.profile.id == "titan_mod"));
+
+        app.world_mut().write_message(MenuAction::StartSoloGame);
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        let cfg = app.world().resource::<ActiveSessionConfig>();
+        assert_eq!(cfg.ruleset.cost_conduit_milli, 2_000);
+        assert_eq!(cfg.ruleset.alloy_price_milli, 25_000);
+        assert_ne!(cfg.required_mod_set_hash, sim_core::vanilla_mod_set_hash());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

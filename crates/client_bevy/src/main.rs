@@ -7,6 +7,7 @@ mod cli;
 mod hud;
 mod input;
 mod map;
+mod mods;
 mod net;
 mod paths;
 mod save_io;
@@ -38,6 +39,9 @@ use crate::cli::{LaunchMode, ParseCliOutcome, parse_env_args, usage_string};
 use crate::hud::HudPlugin;
 use crate::input::InputPlugin;
 use crate::map::IsometricMapPlugin;
+use crate::mods::{
+    DevModsDir, ModPlugin, ModRegistry, resolve_mod_roots, resolve_workspace_dev_mods_dir,
+};
 use crate::net::ClientNetPlugin;
 use crate::paths::UserDirs;
 use crate::save_io::PersistencePlugin;
@@ -99,7 +103,7 @@ pub(crate) fn configure_client_gameplay_app(
     session_config: ActiveSessionConfig,
     logger: JsonlDesyncLogger,
 ) {
-    let initial_world = session_config.world_source.build_world();
+    let initial_world = session_config.build_world();
     let tick_duration = lightyear_tick_duration();
 
     app.insert_resource(logger)
@@ -119,6 +123,7 @@ pub(crate) fn configure_client_gameplay_app(
             CameraControlsPlugin,
             IsometricMapPlugin,
             HudPlugin,
+            ModPlugin,
             MenuUiPlugin,
         ));
 }
@@ -153,9 +158,27 @@ fn main() -> ExitCode {
         }
     };
 
+    let user_dirs = UserDirs::resolve_current();
+    let dev_mods_dir = DevModsDir(resolve_workspace_dev_mods_dir(&assets_dir));
+    let mod_roots = resolve_mod_roots(None, Some(&user_dirs), Some(&dev_mods_dir));
+    let (mod_registry, mod_theme) = ModRegistry::load_from_dirs(
+        &assets_dir,
+        &mod_roots,
+        Some(&user_dirs.mods_enabled_file()),
+    );
+    for warning in mod_registry.last_warnings() {
+        warn!("{warning}");
+    }
+
     let loaded_save = if let Some(load_path) = &cli.load_path {
-        match crate::save_io::load_save_from_path(load_path, &[]) {
-            Ok((header, world)) => Some((header, world)),
+        match crate::save_io::load_save_from_path(load_path, mod_registry.active_stamps()) {
+            Ok((header, world, mod_warning)) => {
+                if let Some(warning) = mod_warning {
+                    eprintln!("Warning: {}", warning.message);
+                    warn!("{}", warning.message);
+                }
+                Some((header, world))
+            }
             Err(err) => {
                 eprintln!("Failed to load save file at {}: {err}", load_path.display());
                 return ExitCode::FAILURE;
@@ -193,12 +216,20 @@ fn main() -> ExitCode {
         LaunchMode::Solo | LaunchMode::Host { .. } => AppState::InGame,
         LaunchMode::Join { .. } => AppState::Connecting,
     };
+    let active_ruleset = mod_registry.merged_ruleset();
+    let active_mod_hash = mod_registry.mod_set_hash();
     let session_config = match (&cli.mode, loaded_save) {
         (LaunchMode::MainMenu | LaunchMode::Solo, Some((_header, world))) => {
-            ActiveSessionConfig::solo_world(default_profile, world)
+            let mut cfg = ActiveSessionConfig::solo_world(default_profile, world);
+            cfg.required_mod_set_hash = active_mod_hash;
+            cfg
         }
         (LaunchMode::MainMenu | LaunchMode::Solo, None) => {
-            ActiveSessionConfig::solo_profile(default_profile)
+            ActiveSessionConfig::solo_profile_with_mods(
+                default_profile,
+                active_ruleset,
+                active_mod_hash,
+            )
         }
         (LaunchMode::Host { bind_addr, name }, Some((header, world))) => {
             let mod_hash = sim_core::compute_mod_set_hash(&header.active_mods);
@@ -211,7 +242,13 @@ fn main() -> ExitCode {
             )
         }
         (LaunchMode::Host { bind_addr, name }, None) => {
-            ActiveSessionConfig::host_profile(default_profile, *bind_addr, name.clone())
+            ActiveSessionConfig::host_profile_with_mods(
+                default_profile,
+                *bind_addr,
+                name.clone(),
+                active_ruleset,
+                active_mod_hash,
+            )
         }
         (
             LaunchMode::Join {
@@ -220,11 +257,16 @@ fn main() -> ExitCode {
                 client_id,
             },
             _,
-        ) => ActiveSessionConfig::join(default_profile, *server_addr, name.clone(), *client_id),
+        ) => ActiveSessionConfig::join_with_mods(
+            default_profile,
+            *server_addr,
+            name.clone(),
+            *client_id,
+            active_mod_hash,
+        ),
     };
     let window_title = cli.window_title();
     let assets_file_path = assets_dir.to_string_lossy().into_owned();
-    let user_dirs = UserDirs::resolve_current();
     let user_settings = UserSettings::load_or_default(&user_dirs.settings_file());
     let (res_w, res_h) = user_settings.display.resolution;
 
@@ -254,6 +296,9 @@ fn main() -> ExitCode {
         .insert_resource(AssetsRootDir(assets_dir))
         .insert_resource(SavesRootDir(user_dirs.saves_dir.clone()))
         .insert_resource(user_dirs)
+        .insert_resource(dev_mods_dir)
+        .insert_resource(mod_registry)
+        .insert_resource(mod_theme)
         .insert_resource(user_settings)
         .add_plugins((default_plugins, TilemapPlugin));
 
@@ -295,7 +340,7 @@ mod tests {
     use crate::state::{MenuScreen, PlayState};
     use crate::ui::connecting::ConnectingScreenRoot;
     use crate::ui::main_menu::{
-        AboutMenuRoot, MainMenuRoot, MultiplayerMenuRoot, NewGameMenuRoot, PlaceholderScreenRoot,
+        AboutMenuRoot, MainMenuRoot, ModsMenuRoot, MultiplayerMenuRoot, NewGameMenuRoot,
     };
     use crate::ui::pause_menu::PauseMenuRoot;
     use crate::ui::save_browser::{LoadGameMenuRoot, PauseLoadPanelRoot, PauseSavePanelRoot};
@@ -434,7 +479,7 @@ mod tests {
         assert_eq!(count_with::<AboutMenuRoot>(app), 0);
         assert_eq!(count_with::<MultiplayerMenuRoot>(app), 0);
         assert_eq!(count_with::<ConnectingScreenRoot>(app), 0);
-        assert_eq!(count_with::<PlaceholderScreenRoot>(app), 0);
+        assert_eq!(count_with::<ModsMenuRoot>(app), 0);
         assert_eq!(count_with::<PauseMenuRoot>(app), 0);
         assert_eq!(count_with::<PauseSavePanelRoot>(app), 0);
         assert_eq!(count_with::<PauseLoadPanelRoot>(app), 0);

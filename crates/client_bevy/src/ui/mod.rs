@@ -125,6 +125,16 @@ pub enum LobbyMenuAction {
     CancelConnecting,
 }
 
+/// Actions targeting the Mod Manager screen ([`MenuScreen::Mods`]).
+#[derive(Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum ModsMenuAction {
+    ToggleMod(String),
+    MoveUp(String),
+    MoveDown(String),
+    Apply,
+    Refresh,
+}
+
 /// Buffered UI action message emitted by menu buttons and widget observers.
 #[derive(Message, Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum MenuAction {
@@ -143,6 +153,7 @@ pub enum MenuAction {
     Saves(SaveMenuAction),
     Settings(SettingsMenuAction),
     Lobby(LobbyMenuAction),
+    Mods(ModsMenuAction),
 }
 
 /// Marker for menu toast banners rendered inside Main Menu screens.
@@ -165,6 +176,12 @@ pub(crate) fn menu_toast_banner_appearance(
             Color::srgba(0.24, 0.06, 0.06, 0.92),
             theme.accent_danger.to_color(),
             Color::srgb(1.0, 0.82, 0.78),
+        ),
+        ToastKind::Warning => (
+            "!",
+            Color::srgba(0.24, 0.16, 0.05, 0.94),
+            theme.accent_amber.to_color(),
+            Color::srgb(1.0, 0.92, 0.72),
         ),
         ToastKind::Info => (
             ">",
@@ -478,6 +495,119 @@ impl UiTheme {
             ..default()
         }
     }
+
+    /// Atomically apply a partial [`UiThemeOverride`] onto `self`, validating before committing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UiConfigError::InvalidField`] without mutating `self` if any color or size is invalid.
+    pub fn apply_override(&mut self, patch: &UiThemeOverride) -> Result<(), UiConfigError> {
+        let mut candidate = self.clone();
+        macro_rules! apply_opt {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    if let Some(val) = patch.$field {
+                        candidate.$field = val;
+                    }
+                )+
+            };
+        }
+        apply_opt!(
+            backdrop_overlay,
+            panel_bg,
+            panel_border,
+            card_bg,
+            card_selected_bg,
+            card_selected_border,
+            button_bg,
+            button_hover_bg,
+            button_disabled_bg,
+            button_border,
+            button_hover_border,
+            button_disabled_border,
+            field_bg,
+            field_border,
+            field_focused_border,
+            text_title,
+            text_primary,
+            text_secondary,
+            text_muted,
+            text_disabled,
+            accent_amber,
+            accent_ok,
+            accent_danger,
+            corner_radius_px,
+            border_width_px,
+            panel_padding_px,
+            row_gap_px,
+            button_width_px,
+            button_height_px,
+            font_size_title_px,
+            font_size_subtitle_px,
+            font_size_heading_px,
+            font_size_body_px,
+            font_size_small_px,
+        );
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+}
+
+/// Partial theme override parsed from an enabled mod's `ui/theme.ron` file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiThemeOverride {
+    pub backdrop_overlay: Option<RgbaColor>,
+    pub panel_bg: Option<RgbaColor>,
+    pub panel_border: Option<RgbaColor>,
+    pub card_bg: Option<RgbaColor>,
+    pub card_selected_bg: Option<RgbaColor>,
+    pub card_selected_border: Option<RgbaColor>,
+    pub button_bg: Option<RgbaColor>,
+    pub button_hover_bg: Option<RgbaColor>,
+    pub button_disabled_bg: Option<RgbaColor>,
+    pub button_border: Option<RgbaColor>,
+    pub button_hover_border: Option<RgbaColor>,
+    pub button_disabled_border: Option<RgbaColor>,
+    pub field_bg: Option<RgbaColor>,
+    pub field_border: Option<RgbaColor>,
+    pub field_focused_border: Option<RgbaColor>,
+    pub text_title: Option<RgbaColor>,
+    pub text_primary: Option<RgbaColor>,
+    pub text_secondary: Option<RgbaColor>,
+    pub text_muted: Option<RgbaColor>,
+    pub text_disabled: Option<RgbaColor>,
+    pub accent_amber: Option<RgbaColor>,
+    pub accent_ok: Option<RgbaColor>,
+    pub accent_danger: Option<RgbaColor>,
+    pub corner_radius_px: Option<f32>,
+    pub border_width_px: Option<f32>,
+    pub panel_padding_px: Option<f32>,
+    pub row_gap_px: Option<f32>,
+    pub button_width_px: Option<f32>,
+    pub button_height_px: Option<f32>,
+    pub font_size_title_px: Option<f32>,
+    pub font_size_subtitle_px: Option<f32>,
+    pub font_size_heading_px: Option<f32>,
+    pub font_size_body_px: Option<f32>,
+    pub font_size_small_px: Option<f32>,
+}
+
+impl UiThemeOverride {
+    /// Parse a partial UI theme override from RON text.
+    ///
+    /// Supports both implicit `Some` syntax (`corner_radius_px: 8.0`) and explicit `Some(...)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UiConfigError::Parse`] if RON decoding fails.
+    pub fn from_ron_str(source: &str) -> Result<Self, UiConfigError> {
+        ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(source)
+            .map_err(UiConfigError::Parse)
+    }
 }
 
 const fn default_true() -> bool {
@@ -558,8 +688,8 @@ impl Default for MenuLayout {
                     id: "mods".to_owned(),
                     label: "Mods".to_owned(),
                     action: MenuAction::OpenScreen(MenuScreen::Mods),
-                    enabled: false,
-                    badge: Some("PHASE 6".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -751,11 +881,21 @@ impl Plugin for MenuUiPlugin {
             app.add_message::<WorldReloaded>();
         }
 
-        let theme = UiTheme::load_or_default(&assets_dir);
+        if app
+            .world()
+            .get_resource::<crate::mods::ModRegistry>()
+            .is_none()
+        {
+            crate::mods::ModPlugin.build(app);
+        }
+
         let layout = MenuLayout::load_or_default(&assets_dir);
 
-        app.insert_resource(theme)
-            .insert_resource(layout)
+        if app.world().get_resource::<UiTheme>().is_none() {
+            let theme = UiTheme::load_or_default(&assets_dir);
+            app.insert_resource(theme);
+        }
+        app.insert_resource(layout)
             .register_type::<MenuToastBanner>()
             .register_type::<MenuToastBannerText>()
             .add_message::<MenuAction>()
@@ -829,6 +969,32 @@ mod tests {
 
         let missing = std::env::temp_dir().join("chokeprice_nonexistent_theme_dir_phase3");
         assert_eq!(UiTheme::load_or_default(&missing), UiTheme::default());
+    }
+
+    #[test]
+    fn theme_override_layers_partial_fields_and_rejects_invalid_values() {
+        let mut theme = UiTheme::default();
+        let patch_a = UiThemeOverride::from_ron_str(
+            r#"(panel_border: (0.20, 0.80, 0.90, 1.0), corner_radius_px: 10.0)"#,
+        )
+        .expect("patch A parses");
+        let patch_b =
+            UiThemeOverride::from_ron_str(r#"(corner_radius_px: 4.0)"#).expect("patch B parses");
+
+        theme.apply_override(&patch_a).expect("apply patch A");
+        theme.apply_override(&patch_b).expect("apply patch B");
+
+        assert_eq!(theme.panel_border, RgbaColor(0.20, 0.80, 0.90, 1.0));
+        assert!((theme.corner_radius_px - 4.0).abs() < f32::EPSILON);
+
+        let before = theme.clone();
+        let invalid =
+            UiThemeOverride::from_ron_str("(font_size_body_px: 0.0)").expect("invalid parses");
+        assert!(matches!(
+            theme.apply_override(&invalid),
+            Err(UiConfigError::InvalidField("font_size_body_px"))
+        ));
+        assert_eq!(theme, before);
     }
 
     #[test]

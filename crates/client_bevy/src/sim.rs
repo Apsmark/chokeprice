@@ -108,6 +108,7 @@ impl PendingCommands {
 pub enum ToastKind {
     #[default]
     Error,
+    Warning,
     Info,
 }
 
@@ -130,6 +131,13 @@ impl HudToast {
         self.message = Some(message.into());
         self.kind = ToastKind::Error;
         self.remaining_secs = TOAST_DURATION_SECS;
+    }
+
+    /// Display a non-blocking warning toast for double the standard duration.
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.kind = ToastKind::Warning;
+        self.remaining_secs = TOAST_DURATION_SECS * 2.0;
     }
 
     /// Display an informational toast for [`TOAST_DURATION_SECS`].

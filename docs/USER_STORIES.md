@@ -28,6 +28,7 @@
 | **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, state machine, RON menus & pause UI | `HU-VIS-010` – `HU-VIS-130` | `Implemented & Verified` |
 | **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle, multiplayer lobby & `.cpsave` hosting | `HU-NET-010` – `HU-NET-110` | `Implemented & Verified` |
 | **`EP-PER`** | Persistence & Settings | Cross-platform paths, atomic `.cpsave` I/O, `SaveCatalog`, solo autosave, `UserSettings`, Save/Load/Settings UI | `HU-PER-010` – `HU-PER-100` | `Implemented & Verified` |
+| **`EP-MOD`** | Mod Manager & Data-Pack Loader | Mod discovery, validation, `mods_enabled.ron`, layered RON data packs, `MenuScreen::Mods`, end-to-end mod-hash propagation | `HU-MOD-010` – `HU-MOD-040` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
 ---
@@ -168,17 +169,17 @@
     **Then** valid saves restore an identical `SimWorld` with matching `state_hash`, while invalid magic, unsupported version, truncated frames, payload corruption, or `state_hash` mismatch return `Err(SaveError)`.
 * **Traceability:** `crates/sim_core/src/save.rs` (`SaveHeader`, `SaveError`, `encode_save`, `peek_header`, `decode_save`), tests `encode_and_decode_round_trip_preserves_world_and_post_load_determinism`, `peek_header_decodes_metadata_without_touching_world_payload`, `rejects_invalid_magic_future_version_zero_version_and_truncated_bytes`, `decode_save_rejects_payload_bitflip_and_state_hash_mismatch`.
 
-#### `HU-SIM-080` — Data-Driven Fixed-Point `RulesetConfig` Economy Overrides
+#### `HU-SIM-080` — Data-Driven Fixed-Point `RulesetConfig` & Layered `RulesetOverride` Economy Overrides
 * **Epic:** `EP-SIM` | **Crate:** `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
-* **Story:** **As a** mod author or balance designer, **I want** building costs, demolition refund ratios, extraction rates, buffer caps, smelting ratios, and export prices parameterized by a RON-deserializable `RulesetConfig` embedded in `SimWorld`, **so that** mods can override economy tuning deterministically without breaking vanilla defaults.
+* **Story:** **As a** mod author or balance designer, **I want** building costs, demolition refund ratios, extraction rates, buffer caps, smelting ratios, and export prices parameterized by a RON-deserializable `RulesetConfig` and layerable `RulesetOverride` embedded in `SimWorld`, **so that** multiple mods can override economy tuning deterministically in load order without breaking vanilla defaults.
 * **Acceptance Criteria (Gherkin):**
-  * **Given** `RulesetConfig::default()` or a partial RON override using `#[serde(default)]`,  
-    **When** `RulesetConfig::from_ron_str` and `validate()` execute,  
-    **Then** unspecified fields retain exact vanilla `COST_*` / rate constants while invalid values (negative costs/rates, refund ratio outside `0..=1_000`, `ore_per_alloy < 1`) return `Err(RulesetError)`.
+  * **Given** `RulesetConfig::default()`, a partial `RulesetConfig::from_ron_str`, or sequential `RulesetOverride::from_ron_str` patches applied via `RulesetConfig::apply_override`,  
+    **When** parsing and `validate()` execute,  
+    **Then** unspecified fields retain prior/vanilla `COST_*` / rate constants while invalid values (negative costs/rates, refund ratio outside `0..=1_000`, `ore_per_alloy < 1`) return `Err(RulesetError)` without mutating state.
   * **Given** `SimWorld::with_ruleset(profile, ruleset)`,  
     **When** commands are applied, ticks step, and `canonical_bytes()` / `state_hash()` run,  
-    **Then** the custom ruleset governs costs, refunds, throughput, and state hashes, while `SimWorld::new(profile)` remains bit-identical to vanilla defaults.
-* **Traceability:** `crates/sim_core/src/economy.rs` (`RulesetConfig`, `RulesetError`), `crates/sim_core/src/world.rs` (`SimWorld::with_ruleset`, `SimWorld::ruleset`), tests `default_ruleset_matches_vanilla_constants_and_refunds`, `partial_ron_override_merges_with_vanilla_defaults`, `validate_rejects_zero_ore_per_alloy_negative_values_and_excess_refund_ratio`, `sim_world_with_custom_ruleset_overrides_costs_production_and_state_hash`.
+    **Then** the custom ruleset governs costs, refunds, throughput, HUD tool-cost display, and state hashes, while `SimWorld::new(profile)` remains bit-identical to vanilla defaults.
+* **Traceability:** `crates/sim_core/src/economy.rs` (`RulesetConfig`, `RulesetOverride`, `RulesetError`), `crates/sim_core/src/world.rs` (`SimWorld::with_ruleset`, `SimWorld::ruleset`), `crates/client_bevy/src/hud.rs` (`format_tool_banner`), tests `economy::tests::layered_overrides_preserve_earlier_fields_and_latest_wins`, `world::tests::sim_world_with_custom_ruleset_overrides_costs_production_and_state_hash`.
 
 ---
 
@@ -420,7 +421,7 @@
   * **Given** a client sends `ClientHello` whose `mod_set_hash` mismatches `ServerModPolicy::required_mod_set_hash`,  
     **When** `AuthoritativeServerPlugin` processes the handshake,  
     **Then** the server sends `JoinRejected { reason }` over `ReliableOrderedChannel`, refuses `WorldSnapshot`, `PlayerId` allocation, and commands, and disconnects the rejected peer cleanly after packet flush.
-* **Traceability:** `crates/net_protocol/src/messages.rs` (`ClientHello`, `JoinRejected`), `crates/server_headless/src/lib.rs` (`ServerModPolicy`, `handle_client_hello`, `evict_rejected_peers`), `crates/client_bevy/src/net.rs` (`recv_join_rejected`), tests `protocol_plugin_registers_messages_and_channels`, `client_hello_and_join_rejected_postcard_round_trip`, `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot`.
+* **Traceability:** `crates/net_protocol/src/messages.rs` (`ClientHello`, `JoinRejected`), `crates/server_headless/src/lib.rs` (`ServerModPolicy`, `handle_client_hello`, `evict_rejected_peers`, `drain_client_commands`), `crates/client_bevy/src/net.rs` (`NetSessionState::from_mode_with_mod_hash`, `recv_join_rejected`), tests `protocol_plugin_registers_messages_and_channels`, `client_hello_and_join_rejected_postcard_round_trip`, `coop_lockstep::{matching_non_vanilla_mod_set_hash_connects_and_syncs_with_custom_ruleset, mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot}`.
 
 #### `HU-NET-070` — Unconditional Lightyear Plugin Registration & Dynamic Session Lifecycle
 * **Epic:** `EP-NET` | **Crate:** `client_bevy`, `server_headless`, `net_protocol` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
@@ -516,14 +517,17 @@
     **Then** writes flush `<slot>.cpsave.tmp` and rename atomically to `<slot>.cpsave` leaving no `.tmp` artifact on success or preserving the prior slot on failure.
 * **Traceability:** `crates/client_bevy/src/save_io.rs` (`SlotName`, `write_file_atomic`, `save_world_to_slot`, `delete_slot`), tests `save_io::tests::{slot_name_rejects_traversal_separators_reserved_and_empty, atomic_write_replaces_existing_and_leaves_no_tmp, failed_atomic_write_preserves_previous_slot, delete_slot_removes_file_and_rejects_unsafe_names}`.
 
-#### `HU-PER-040` — Hash-Verified Slot Load & Non-Panicking Corrupt/Mismatch Reporting
+#### `HU-PER-040` — Hash-Verified Slot Load & Non-Blocking Mod-Mismatch Warning
 * **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
-* **Story:** **As a** player loading a save, **I want** `load_slot` to verify `blake3` integrity via `sim_core::decode_save` and active mod parity, **so that** corrupt or incompatible saves fail gracefully with visible UI feedback.
+* **Story:** **As a** player loading a save, **I want** `load_slot` to verify `blake3` integrity via `sim_core::decode_save` and surface a non-blocking warning when the save's `active_mods` differ from currently enabled mods, **so that** corrupt saves are rejected safely while mod-differing self-contained saves remain loadable with clear risk notice.
 * **Acceptance Criteria (Gherkin):**
   * **Given** a valid `.cpsave` matching local `ModStamp`s,  
     **When** `load_slot` executes,  
-    **Then** it returns `(SaveHeader, SimWorld)` with matching `state_hash`, whereas truncated/corrupt/missing files or mod-set mismatches return `Err(SaveIoError)` and surface via `HudToast`.
-* **Traceability:** `crates/client_bevy/src/save_io.rs` (`load_slot`, `SaveIoError`, `WorldReloaded`), tests `save_io::tests::{disk_round_trip_preserves_state_hash_and_reports_corrupt_or_missing, mod_mismatch_slot_is_flagged_and_load_refused}`.
+    **Then** it returns `(SaveHeader, SimWorld, None)` with matching `state_hash`, whereas truncated, missing, or `blake3`-corrupted files return `Err(SaveIoError)` and surface via `HudToast`.
+  * **Given** a valid `.cpsave` whose `header.active_mods` hash differs from active local mods,  
+    **When** `load_slot` or the UI Save Browser / Continue / Host Saved Colony loader executes,  
+    **Then** `SaveCatalog` flags `MOD MISMATCH`, loading remains permitted, and a non-blocking `SaveModMismatchWarning` (`ToastKind::Warning`) informs the player that economy or gameplay behavior may differ.
+* **Traceability:** `crates/client_bevy/src/save_io.rs` (`load_slot`, `load_save_from_path`, `SaveModMismatchWarning`, `SaveIoError`, `WorldReloaded`), `crates/client_bevy/src/ui/save_browser.rs`, tests `save_io::tests::{disk_round_trip_preserves_state_hash_and_reports_corrupt_or_missing, mod_mismatch_slot_flags_warning_without_blocking_load}`, `ui::save_browser::tests::save_and_load_records_active_mods_and_warns_non_blocking_on_mismatch`.
 
 #### `HU-PER-050` — Solo-Only Configurable Autosave Timer
 * **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
@@ -584,6 +588,55 @@
     **When** editing display, camera, gameplay autosave, audio, or multiplayer defaults in `SettingsDraft`,  
     **Then** **Apply / Save** validates, commits to `UserSettings` (triggering live reactivity), and persists `settings.ron`; **Reset to Defaults** resets the draft and UI widgets; **Back** / `Esc` discards uncommitted changes cleanly.
 * **Traceability:** `crates/client_bevy/src/ui/settings_menu.rs` (`SettingsMenuRoot`, `SettingsDraft`, `spawn_pause_settings_panel`), tests `ui::settings_menu::tests::{apply_commits_draft_persists_and_triggers_live_apply, back_discards_draft_and_reset_loads_defaults_into_widgets}`, `brp-visual-smoke`.
+
+---
+
+### Epic `EP-MOD`: Mod Manager, RON Data-Pack Loader & Mod Parity (`client_bevy`, `server_headless`)
+
+#### `HU-MOD-010` — Mod Discovery, Manifest/Dependency Validation & Load-Order Persistence
+* **Epic:** `EP-MOD` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player or modder, **I want** `ModRegistry` to scan `UserDirs::mods_dir` (and optional dev `./mods/`) for `mod.ron` manifests, isolate malformed/incompatible/missing-dep/cyclic mods without crashing startup, persist enabled mod IDs in load order to `mods_enabled.ron`, and cache `mod_set_hash` + `Vec<ModStamp>`, **so that** broken mods never break the client and valid mods stay deterministic.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** valid, malformed, duplicate-ID, `min_game_version`-incompatible, missing-dependency, and cyclic-dependency mod folders,  
+    **When** `ModRegistry::load_from_dirs` / `scan_mod_roots` executes,  
+    **Then** valid mods receive deterministic `blake3` `content_hash` digests, broken mods are marked `ModValidationStatus::Invalid(reason)` without panicking, and `apply_selection` prevents enabling invalid mods or mods whose dependencies are disabled.
+  * **Given** valid enabled mod IDs persisted via `EnabledModsConfig::persist`,  
+    **When** reloading from `<config_dir>/chokeprice/mods_enabled.ron`,  
+    **Then** enabled load order and `mod_set_hash` restore identically, while corrupt/unsupported `mods_enabled.ron` falls back cleanly to vanilla defaults.
+* **Traceability:** `crates/client_bevy/src/mods.rs` (`ModRegistry`, `ModPlugin`, `EnabledModsConfig`, `scan_mod_roots`, `compute_mod_dir_content_hash`, `validate_enabled_order`), `crates/client_bevy/src/paths.rs` (`UserDirs::mods_enabled_file`), tests `mods::tests::{discovers_and_isolates_invalid_mod_ron, validates_missing_and_circular_dependencies, persists_and_reloads_enabled_order, mod_set_hash_stability_and_content_sensitivity}`.
+
+#### `HU-MOD-020` — Layered RON Data-Pack Merging (`planets/*.ron`, `economy.ron`, `ui/theme.ron`)
+* **Epic:** `EP-MOD` | **Crate:** `client_bevy`, `sim_core` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player enabling multiple data-pack mods, **I want** enabled mods' `planets/*.ron`, `economy.ron`, and `ui/theme.ron` files merged in deterministic load order, **so that** later mods cleanly append or override earlier mods and vanilla defaults.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** two enabled mods where the second overrides a `PlanetProfile::id`, specific `RulesetOverride` fields, and `UiThemeOverride` fields while leaving other fields unspecified,  
+    **When** `merge_enabled_data_packs` / `apply_selection` runs,  
+    **Then** `NewGameState` and `LobbyDraft` planet lists reflect appended/overridden planets, `ActiveSessionConfig::ruleset` preserves unoverridden fields from earlier mods while applying later overrides, and `UiTheme` updates immediately when **Apply Mods** is clicked.
+* **Traceability:** `crates/client_bevy/src/mods.rs` (`try_merge_enabled_data_packs`), `crates/client_bevy/src/ui/mod.rs` (`UiThemeOverride`, `UiTheme::apply_override`), `crates/sim_core/src/economy.rs` (`RulesetOverride`, `RulesetConfig::apply_override`), `crates/client_bevy/src/state.rs` (`ActiveSessionConfig::build_world`), test `mods::tests::load_order_planet_economy_and_theme_override_precedence`.
+
+#### `HU-MOD-030` — Main Menu Mod Manager UI (`MenuScreen::Mods`)
+* **Epic:** `EP-MOD` | **Crate:** `client_bevy`, `assets/` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player on the Main Menu, **I want** an interactive **Mods** screen displaying discovered mods, validation status, enable/disable toggles, Move Up / Move Down load-order controls, an **Apply Mods** button, and the active `mod_set_hash` prefix, **so that** I can curate my active mod load order without editing config files manually.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::Mods` entered from the enabled **Mods** item in `assets/ui/menus.ron`,  
+    **When** `spawn_mods_menu` renders `ModsMenuRoot`,  
+    **Then** each mod displays name, version, author, description, validation badge/error, enable toggle (disabled for invalid mods), and Up/Down reorder buttons alongside **Refresh**, **Apply Mods**, **Back**, and active/draft `mod_set_hash` prefix readouts.
+  * **Given** valid mods toggled and reordered in `ModsDraft`,  
+    **When** **Apply Mods** (`ModsMenuAction::Apply`) executes,  
+    **Then** `mods_enabled.ron` persists, `ModRegistry`, `UiTheme`, `SaveCatalog`, and `ActiveSessionConfig` update immediately, and `ModsMenuRoot` reflects the new theme and `mod_set_hash`.
+* **Traceability:** `assets/ui/menus.ron`, `crates/client_bevy/src/ui/mod.rs` (`ModsMenuAction`), `crates/client_bevy/src/ui/main_menu.rs` (`ModsMenuRoot`, `ModsDraft`, `spawn_mods_menu`, `dispatch_mods_actions`, `sync_mods_visuals`), tests `ui::main_menu::tests::{mods_screen_lists_valid_and_broken_mods_prevents_enabling_invalid, mods_screen_reorders_toggles_applies_theme_and_updates_hash}`.
+
+#### `HU-MOD-040` — End-to-End Mod-Hash Propagation & Lockstep Parity
+* **Epic:** `EP-MOD` | **Crate:** `client_bevy`, `server_headless` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** co-op host or joining player with mods enabled, **I want** `ModRegistry::mod_set_hash()` propagated into `ActiveSessionConfig`, `NetSessionState`, `ClientHello`, `ServerModPolicy`, and the Multiplayer Join hash readout, **so that** matching modded peers play in lockstep with shared `RulesetConfig` while mismatched peers receive `JoinRejected` before command submission.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a Host/Server and Join client with matching non-vanilla `mod_set_hash` and custom `RulesetConfig`,  
+    **When** they connect and execute commands across a 50-tick `ChecksumReport`,  
+    **Then** `HostClient` and remote peers pass `ClientHello` validation, use the modded `RulesetConfig`, and converge on identical `SimWorld::state_hash()`.
+  * **Given** a client whose `mod_set_hash` differs from `ServerModPolicy::required_mod_set_hash`,  
+    **When** `ClientHello` arrives,  
+    **Then** the server replies with `JoinRejected { reason }`, ignores any commands from the rejected entity, and the client returns to `MenuScreen::Multiplayer` displaying the exact mismatch message.
+* **Traceability:** `crates/client_bevy/src/net.rs` (`NetSessionState::from_mode_with_mod_hash`), `crates/client_bevy/src/main.rs`, `crates/client_bevy/src/ui/main_menu.rs`, `crates/server_headless/src/lib.rs` (`ServerModPolicy`, `handle_client_hello`, `drain_client_commands`), tests `coop_lockstep::{matching_non_vanilla_mod_set_hash_connects_and_syncs_with_custom_ruleset, mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot}`, `ui::connecting::tests::connecting_join_rejected_routes_to_multiplayer_with_exact_banner`.
 
 ---
 
@@ -662,13 +715,17 @@
 | **`HU-PER-010`** | Cross-Platform User Data Dirs | `client_bevy/src/paths.rs` (`UserDirs`, `resolve_user_dirs`) | `paths::tests::*` |
 | **`HU-PER-020`** | Header-Only `SaveCatalog` Scan | `client_bevy/src/save_io.rs` (`scan_saves_dir`, `read_header_prefix`) | `save_io::tests::{catalog_sorts_*, header_scan_*}` |
 | **`HU-PER-030`** | Atomic Slot Write, Sanitize & Delete | `client_bevy/src/save_io.rs` (`SlotName`, `write_file_atomic`, `delete_slot`) | `save_io::tests::{slot_name_*, atomic_write_*, failed_atomic_*, delete_slot_*}` |
-| **`HU-PER-040`** | Verified Slot Load & Error Banner | `client_bevy/src/save_io.rs` (`load_slot`, `SaveIoError`) | `save_io::tests::{disk_round_trip_*, mod_mismatch_*}` |
+| **`HU-PER-040`** | Verified Slot Load & Mod Warning | `client_bevy/src/save_io.rs` (`load_slot`, `SaveModMismatchWarning`) | `save_io::tests::{disk_round_trip_*, mod_mismatch_*}`, `save_browser::tests::*` |
 | **`HU-PER-050`** | Solo-Only Configurable Autosave | `client_bevy/src/save_io.rs` (`AutosaveTimer`, `run_autosave`) | `save_io::tests::autosave_writes_only_in_solo_running_ingame_and_respects_zero_interval` |
 | **`HU-PER-060`** | Versioned `UserSettings` (`settings.ron`) | `client_bevy/src/settings.rs` (`UserSettings`, `persist`) | `settings::tests::{settings_ron_*, partial_or_malformed_*, future_schema_*, persist_*}` |
 | **`HU-PER-070`** | Live Window, UI Scale, Camera & Audio | `client_bevy/src/{settings,camera}.rs` (`CameraTuning`, `UserSettingsPlugin`) | `settings::tests::{display_*, apply_*, audio_*}, camera::tests::*` |
 | **`HU-PER-080`** | Main Menu Continue & Load Browser | `client_bevy/src/ui/{save_browser,main_menu,mod}.rs` | `ui::save_browser::tests::{load_screen_*, delete_*}`, `brp-visual-smoke` |
 | **`HU-PER-090`** | Pause Save & In-Place Solo Load | `client_bevy/src/ui/{save_browser,pause_menu}.rs`, `sim.rs::replace_world` | `ui::save_browser::tests::{pause_save_*, pause_load_*, save_disabled_*}`, `brp-visual-smoke` |
 | **`HU-PER-100`** | Shared Settings Screen | `client_bevy/src/ui/settings_menu.rs` (`SettingsMenuRoot`, `SettingsDraft`) | `ui::settings_menu::tests::*`, `brp-visual-smoke` |
+| **`HU-MOD-010`** | Mod Discovery, Validation & Order | `client_bevy/src/mods.rs` (`ModRegistry`, `EnabledModsConfig`) | `mods::tests::{discovers_*, validates_*, persists_*, mod_set_hash_*}` |
+| **`HU-MOD-020`** | Layered RON Data-Pack Merging | `client_bevy/src/mods.rs`, `ui/mod.rs`, `sim_core/src/economy.rs` | `mods::tests::load_order_planet_economy_and_theme_override_precedence` |
+| **`HU-MOD-030`** | Main Menu Mod Manager UI | `assets/ui/menus.ron`, `client_bevy/src/ui/main_menu.rs` (`ModsMenuRoot`) | `ui::main_menu::tests::mods_screen_*`, `brp-visual-smoke` |
+| **`HU-MOD-040`** | Mod-Hash Propagation & Lockstep | `client_bevy/src/net.rs`, `server_headless/src/lib.rs` | `coop_lockstep::matching_non_vanilla_mod_set_hash_connects_and_syncs_with_custom_ruleset` |
 | **`HU-DEV-010`** | Feature-Gated `dev-brp` Smoke Check | `client_bevy/src/main.rs`, `brp-visual-smoke/SKILL.md` | `cargo check -p client_bevy --features dev-brp` |
 | **`NFR-DET-010`** | Cross-Platform Determinism | `crates/sim_core`, `crates/net_protocol` | `sim-determinism-gate`, `sim_core/tests/parity.rs` |
 | **`NFR-REL-010`** | Crate Isolation & Read-Only Mirror | `Cargo.toml`, `client_bevy/src/sim.rs` | `cargo check --workspace` |

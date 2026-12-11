@@ -26,15 +26,16 @@ use net_protocol::{
     lightyear_tick_duration,
 };
 use server_headless::{
-    AuthoritativeServerPlugin, AuthoritativeSimWorld, ConnectedPeerRegistry,
+    AuthoritativeServerPlugin, AuthoritativeSimWorld, ConnectedPeerRegistry, ServerModPolicy,
     load_authoritative_save_from_path, spawn_netcode_udp_server,
 };
 use sim_core::economy::{
     COST_CONDUIT_MILLI, COST_EXPORT_HUB_MILLI, COST_EXTRACTOR_MILLI, COST_PROCESSOR_MILLI,
+    RulesetConfig, RulesetOverride,
 };
 use sim_core::{
-    BuildingKind, CommandError, PlanetProfile, PlayerCommand, PlayerId, SimWorld, Terrain, Tick,
-    TilePos, encode_save, vanilla_mod_set_hash,
+    BuildingKind, CommandError, ModStamp, PlanetProfile, PlayerCommand, PlayerId, SimWorld,
+    Terrain, Tick, TilePos, compute_mod_set_hash, encode_save, vanilla_mod_set_hash,
 };
 
 fn mars_profile_path() -> PathBuf {
@@ -1203,4 +1204,109 @@ fn host_client_loaded_from_cpsave_syncs_remote_udp_peer_to_identical_state_hash(
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn matching_non_vanilla_mod_set_hash_connects_and_syncs_with_custom_ruleset() {
+    let profile = PlanetProfile::load_from_path(mars_profile_path()).expect("load mars_prototype");
+    let mut ruleset = RulesetConfig::vanilla();
+    let patch =
+        RulesetOverride::from_ron_str("(cost_conduit_milli: 2_000, alloy_price_milli: 25_000)")
+            .expect("override parses");
+    ruleset.apply_override(&patch).expect("valid override");
+
+    let custom_world = SimWorld::with_ruleset(profile, ruleset);
+    let (_site, open_tile) = find_test_sites(&custom_world);
+    let starting_credits = custom_world.treasury().credits_milli;
+
+    let mod_stamp = ModStamp {
+        id: "fast_logistics".to_owned(),
+        version: "1.0.0".to_owned(),
+        content_hash: *blake3::hash(b"fast_logistics_v1").as_bytes(),
+    };
+    let mod_hash = compute_mod_set_hash(&[mod_stamp]);
+
+    let mut server = App::new();
+    server
+        .add_plugins((
+            MinimalPlugins,
+            ServerPlugins {
+                tick_duration: lightyear_tick_duration(),
+            },
+            ProtocolPlugin,
+            AuthoritativeServerPlugin,
+        ))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            20,
+        )))
+        .insert_resource(AuthoritativeSimWorld::new(custom_world))
+        .insert_resource(ServerModPolicy {
+            required_mod_set_hash: mod_hash,
+        })
+        .insert_resource(JsonlDesyncLogger::disabled(
+            DesyncLogRole::HeadlessServer,
+            "server",
+        ))
+        .add_systems(Startup, |mut commands: Commands| {
+            spawn_netcode_udp_server(&mut commands, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        });
+    server.finish();
+    server.cleanup();
+    server.update();
+
+    let server_addr = server_bound_addr(&mut server);
+    let mut c_match =
+        spawn_headless_udp_client_app_with_mods(server_addr, 901, "ModdedPeer", mod_hash, None);
+    let mut c_mismatch = spawn_headless_udp_client_app(server_addr, 902, "VanillaPeer", None);
+
+    {
+        let mut apps = [&mut server, &mut c_match, &mut c_mismatch];
+        wait_until(&mut apps, Duration::from_secs(5), |views| {
+            let s_match = views[1].world().resource::<TestClientState>();
+            let s_mismatch = views[2].world().resource::<TestClientState>();
+            s_match.world.is_some()
+                && s_match.peers.len() == 1
+                && !s_mismatch.join_rejected.is_empty()
+                && s_mismatch.disconnected
+        });
+    }
+
+    let s_mismatch = c_mismatch.world().resource::<TestClientState>();
+    assert!(s_mismatch.world.is_none());
+    assert!(
+        s_mismatch.join_rejected[0]
+            .reason
+            .contains("Mod set mismatch")
+    );
+
+    c_match
+        .world_mut()
+        .resource_mut::<TestClientState>()
+        .outbound_commands
+        .push((
+            PlayerCommand::PlaceBuilding {
+                pos: open_tile,
+                kind: BuildingKind::Conduit,
+            },
+            false,
+        ));
+
+    {
+        let mut apps = [&mut server, &mut c_match];
+        wait_until(&mut apps, Duration::from_secs(6), |views| {
+            let sw = views[0].world().resource::<AuthoritativeSimWorld>().world();
+            let cs = views[1].world().resource::<TestClientState>();
+            sw.tick().0 >= 55
+                && cs.world.as_ref().is_some_and(|w| w.tick() == sw.tick())
+                && !cs.checksum_results.is_empty()
+        });
+    }
+
+    let sw = server.world().resource::<AuthoritativeSimWorld>().world();
+    let cs = c_match.world().resource::<TestClientState>();
+    let cw = cs.world.as_ref().expect("matching client world");
+    assert!(sw.building_at(open_tile).is_some());
+    assert_eq!(sw.treasury().credits_milli, starting_credits - 2_000);
+    assert!(cs.checksum_results.iter().all(|(_, ok)| *ok));
+    assert_eq!(sw.state_hash(), cw.state_hash());
 }

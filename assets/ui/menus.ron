@@ -31,8 +31,6 @@
             id: "mods",
             label: "Mods",
             action: OpenScreen(Mods),
-            enabled: false,
-            badge: Some("PHASE 6"),
         ),
         (
             id: "settings",

@@ -4,7 +4,7 @@
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontSource};
-use sim_core::{BuildingKind, MILLI_UNIT, TilePos as SimTilePos};
+use sim_core::{BuildingKind, MILLI_UNIT, RulesetConfig, TilePos as SimTilePos};
 
 use crate::input::SelectedTool;
 use crate::map::HoveredTile;
@@ -96,7 +96,7 @@ fn spawn_hud(
         treasury.credits_per_sec_milli,
         &sim.world().profile().name,
     );
-    let initial_tool = format_tool_banner(selected.0);
+    let initial_tool = format_tool_banner(selected.0, sim.world().ruleset());
     let (initial_net_text, initial_net_color) = format_net_status(session.as_deref());
     let (initial_toast_vis, initial_toast_text, toast_bg, toast_border, toast_text_color) =
         toast_appearance(&toast);
@@ -243,9 +243,10 @@ fn update_top_bar_credits(
 
 fn update_top_bar_tool(
     selected: Res<SelectedTool>,
+    sim: Res<LocalSimWorld>,
     mut text_q: Query<&mut Text, With<TopBarToolText>>,
 ) {
-    if !selected.is_changed() {
+    if !selected.is_changed() && !sim.is_changed() {
         return;
     }
 
@@ -253,7 +254,7 @@ fn update_top_bar_tool(
         return;
     };
 
-    **text = format_tool_banner(selected.0);
+    **text = format_tool_banner(selected.0, sim.world().ruleset());
 }
 
 fn update_top_bar_net_status(
@@ -283,6 +284,12 @@ fn toast_appearance(toast: &HudToast) -> (Visibility, String, Color, Color, Colo
             Color::srgba(0.24, 0.06, 0.06, 0.92),
             Color::srgba(0.95, 0.35, 0.28, 0.95),
             Color::srgb(1.0, 0.82, 0.78),
+        ),
+        ToastKind::Warning => (
+            "!",
+            Color::srgba(0.24, 0.16, 0.05, 0.94),
+            Color::srgba(0.98, 0.74, 0.28, 0.95),
+            Color::srgb(1.0, 0.92, 0.72),
         ),
         ToastKind::Info => (
             ">",
@@ -373,14 +380,14 @@ fn format_credits_banner(credits_milli: i64, cps_milli: i64, planet_name: &str) 
     format!("{planet_name}  |  Credits: {credits}  |  {cps} cr/s")
 }
 
-fn format_tool_banner(tool: BuildingKind) -> String {
+fn format_tool_banner(tool: BuildingKind, ruleset: &RulesetConfig) -> String {
     let (key, glyph) = match tool {
         BuildingKind::Extractor => ('1', '#'),
         BuildingKind::Conduit => ('2', '='),
         BuildingKind::Processor => ('3', '^'),
         BuildingKind::ExportHub => ('4', '$'),
     };
-    let cost_whole = tool.build_cost_milli() / MILLI_UNIT;
+    let cost_whole = ruleset.build_cost_milli(tool) / MILLI_UNIT;
     format!(
         "Tool: [{key}] {} ({glyph}) {cost_whole} cr   |   1-4  LMB  RMB",
         tool.display_name()
