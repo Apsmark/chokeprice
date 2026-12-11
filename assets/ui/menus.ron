@@ -19,8 +19,8 @@
             id: "load_game",
             label: "Load Game",
             action: OpenScreen(LoadGame),
-            enabled: false,
-            badge: Some("PHASE 4"),
+            requires_saves: true,
+            when_unavailable: Disable,
         ),
         (
             id: "multiplayer",
@@ -40,8 +40,6 @@
             id: "settings",
             label: "Settings",
             action: OpenScreen(Settings),
-            enabled: false,
-            badge: Some("PHASE 5"),
         ),
         (
             id: "about",
@@ -64,22 +62,16 @@
             id: "save_game",
             label: "Save Game",
             action: PauseSaveGame,
-            enabled: false,
-            badge: Some("PHASE 4"),
         ),
         (
             id: "load_game",
             label: "Load Game",
             action: PauseLoadGame,
-            enabled: false,
-            badge: Some("PHASE 4"),
         ),
         (
             id: "settings",
             label: "Settings",
             action: PauseSettings,
-            enabled: false,
-            badge: Some("PHASE 5"),
         ),
         (
             id: "return_menu",

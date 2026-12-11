@@ -27,6 +27,7 @@
 | **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, rulesets, `.cpsave` | `HU-SIM-010` – `HU-SIM-080` | `Implemented & Verified` |
 | **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, state machine, RON menus & pause UI | `HU-VIS-010` – `HU-VIS-130` | `Implemented & Verified` |
 | **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle | `HU-NET-010` – `HU-NET-070` | `Implemented & Verified` |
+| **`EP-PER`** | Persistence & Settings | Cross-platform paths, atomic `.cpsave` I/O, `SaveCatalog`, solo autosave, `UserSettings`, Save/Load/Settings UI | `HU-PER-010` – `HU-PER-100` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
 ---
@@ -310,7 +311,7 @@
   * **Given** sub-screens (`NewGame`, `About`, or navigable `LoadGame`/`Multiplayer`/`Mods`/`Settings` panels),  
     **When** clicking `Back` or pressing `Esc`,  
     **Then** `MenuScreen` returns cleanly to `Home` and `DespawnOnExit` tears down the exited screen tree with zero leaked entities.
-* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`MainMenuRoot`, `PlaceholderScreenRoot`, `find_latest_valid_save`, `spawn_home_menu`), test `ui::main_menu::tests::home_continue_disables_without_saves_and_loads_latest_save_when_present`, `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`.
+* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`MainMenuRoot`, `PlaceholderScreenRoot`, `spawn_home_menu`), `crates/client_bevy/src/ui/save_browser.rs` (`SaveCatalog` Continue dispatch), tests `ui::main_menu::tests::{home_continue_disables_without_saves_and_loads_latest_save_when_present, home_continue_corrupt_newest_shows_banner_and_stays_in_menu}`, `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`.
 
 #### `HU-VIS-110` — New Game Planet Selector, Editable Seed & Solo Launch
 * **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
@@ -438,6 +439,109 @@
 
 ---
 
+### Epic `EP-PER`: Save/Load Persistence, Autosave & User Settings (`client_bevy`)
+
+#### `HU-PER-010` — Cross-Platform User Data Directory Resolution
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player on Linux, Windows, or macOS, **I want** `client_bevy` to resolve platform-standard config, save, and mod directories without extra dependencies or eager filesystem writes, **so that** settings and saves persist cleanly across runs.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** platform and environment lookup (`CHOKEPRICE_DATA_DIR`, `$XDG_CONFIG_HOME`/`$XDG_DATA_HOME`, `%APPDATA%`, `~/Library/Application Support`, or CWD fallback),  
+    **When** `resolve_user_dirs` executes,  
+    **Then** it returns `UserDirs { config_dir, saves_dir, mods_dir }`, ignoring relative XDG paths per spec and creating no directories until a write occurs.
+* **Traceability:** `crates/client_bevy/src/paths.rs` (`UserDirs`, `Platform`, `resolve_user_dirs`), tests `paths::tests::{linux_prefers_absolute_xdg_vars_then_home_dot_dirs, relative_xdg_values_are_ignored_per_spec, windows_uses_appdata_and_macos_uses_library_application_support, chokeprice_data_dir_override_wins_on_every_platform, missing_home_and_vars_fall_back_to_portable_local_dir}`.
+
+#### `HU-PER-020` — Header-Only `SaveCatalog` Scanning & Newest-First Sorting
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player browsing saves, **I want** `SaveCatalog` to scan `saves_dir` using `sim_core::peek_header` on envelope headers only and sort slots newest-first, **so that** save lists stay fast even for large worlds.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `.cpsave`, `.tmp`, foreign, and corrupt files in `saves_dir`,  
+    **When** `scan_saves_dir` runs,  
+    **Then** it reads only the `12 + header_len` byte prefix via `peek_header`, sorts valid slots descending by `saved_unix_secs`, ignores `.tmp`/foreign files, and records corrupt `.cpsave` files in `SaveCatalog::invalid` without panicking.
+* **Traceability:** `crates/client_bevy/src/save_io.rs` (`SaveCatalog`, `SaveSlotEntry`, `read_header_prefix`, `scan_saves_dir`), tests `save_io::tests::{catalog_sorts_newest_first_and_skips_corrupt_tmp_and_foreign_files, header_scan_succeeds_when_payload_is_corrupt}`.
+
+#### `HU-PER-030` — Atomic `.cpsave` Slot Write, Filename Sanitization & Slot Deletion
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player saving or deleting a slot, **I want** slot names sanitized against path traversal and saves written atomically via temp file + flush + rename, **so that** crashes never corrupt existing saves and unsafe paths are rejected.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a raw slot name,  
+    **When** `SlotName::new` validates it,  
+    **Then** empty names, `/`/`\`/`:`/NUL, `.`/`..`, leading dots, and Windows reserved device names return `Err(SaveIoError::InvalidSlotName)` while valid `[A-Za-z0-9 _-]` names (1–48 chars) normalize cleanly.
+  * **Given** a valid `SimWorld` and `SlotName`,  
+    **When** `save_world_to_slot` or `delete_slot` runs,  
+    **Then** writes flush `<slot>.cpsave.tmp` and rename atomically to `<slot>.cpsave` leaving no `.tmp` artifact on success or preserving the prior slot on failure.
+* **Traceability:** `crates/client_bevy/src/save_io.rs` (`SlotName`, `write_file_atomic`, `save_world_to_slot`, `delete_slot`), tests `save_io::tests::{slot_name_rejects_traversal_separators_reserved_and_empty, atomic_write_replaces_existing_and_leaves_no_tmp, failed_atomic_write_preserves_previous_slot, delete_slot_removes_file_and_rejects_unsafe_names}`.
+
+#### `HU-PER-040` — Hash-Verified Slot Load & Non-Panicking Corrupt/Mismatch Reporting
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player loading a save, **I want** `load_slot` to verify `blake3` integrity via `sim_core::decode_save` and active mod parity, **so that** corrupt or incompatible saves fail gracefully with visible UI feedback.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** a valid `.cpsave` matching local `ModStamp`s,  
+    **When** `load_slot` executes,  
+    **Then** it returns `(SaveHeader, SimWorld)` with matching `state_hash`, whereas truncated/corrupt/missing files or mod-set mismatches return `Err(SaveIoError)` and surface via `HudToast`.
+* **Traceability:** `crates/client_bevy/src/save_io.rs` (`load_slot`, `SaveIoError`, `WorldReloaded`), tests `save_io::tests::{disk_round_trip_preserves_state_hash_and_reports_corrupt_or_missing, mod_mismatch_slot_is_flagged_and_load_refused}`.
+
+#### `HU-PER-050` — Solo-Only Configurable Autosave Timer
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** solo player, **I want** the game to automatically write `autosave.cpsave` at the interval configured in `UserSettings::gameplay.autosave_interval_mins` while playing, **so that** progress is never lost without interrupting co-op sessions or pause menus.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `AppState::InGame`, `PlayState::Running`, `SessionMode::Solo`, and `autosave_interval_mins > 0`,  
+    **When** `AutosaveTimer` finishes,  
+    **Then** `run_autosave` writes `autosave.cpsave` read-only from `LocalSimWorld::world()`, refreshes `SaveCatalog`, and shows an info toast; in `Paused`, `Host`, `Join`, or `interval == 0`, no autosave writes occur.
+* **Traceability:** `crates/client_bevy/src/save_io.rs` (`AutosaveTimer`, `run_autosave`), test `save_io::tests::autosave_writes_only_in_solo_running_ingame_and_respects_zero_interval`.
+
+#### `HU-PER-060` — Versioned `UserSettings` (`settings.ron`) Load Fallback, Atomic Persist & Reset
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player customizing preferences, **I want** `UserSettings` (`schema_version = 1`) loaded from `settings.ron` with clamping and safe fallbacks and saved atomically on Apply, **so that** edits survive restarts and malformed files never crash startup.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** missing, partial, out-of-range, malformed, or future-version `settings.ron`,  
+    **When** `UserSettings::load_or_default` runs,  
+    **Then** missing/malformed/future files return defaults without overwriting the file on disk, and out-of-range fields clamp deterministically via `sanitized()`.
+  * **Given** `UserSettings::persist(&dirs)` invoked on Apply,  
+    **When** saving completes,  
+    **Then** pretty RON is written atomically via `write_file_atomic` and round-trips losslessly.
+* **Traceability:** `crates/client_bevy/src/settings.rs` (`UserSettings`, `DisplaySettings`, `ControlSettings`, `MultiplayerSettings`, `GameplaySettings`, `AudioSettings`), tests `settings::tests::{settings_ron_round_trip_preserves_every_field, partial_or_malformed_ron_falls_back_and_out_of_range_values_clamp, future_schema_version_uses_defaults_without_overwriting_file, persist_is_atomic_and_reset_restores_defaults}`.
+
+#### `HU-PER-070` — Live Settings Reactivity for Window, UI Scale, Camera & Audio
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player adjusting settings, **I want** display mode, resolution, VSync, UI scale, camera pan/zoom tuning, and audio volume to apply immediately without restarting, **so that** changes can be tuned interactively.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `UserSettings` changes,  
+    **When** reactive systems run,  
+    **Then** `PrimaryWindow` updates `WindowMode`, `PresentMode`, and `WindowResolution`, `UiScale` updates, `CameraTuning` drives `camera_controls` pan speed, zoom sensitivity, and zoom inversion, and under `#[cfg(feature = "audio")]` `GlobalVolume` updates cleanly (while non-`audio` builds compile and still persist `AudioSettings`).
+* **Traceability:** `crates/client_bevy/src/settings.rs` (`UserSettingsPlugin`, `apply_display_settings`, `apply_camera_tuning`, `apply_audio_settings`), `crates/client_bevy/src/camera.rs` (`CameraTuning`, `next_zoom_target`), tests `settings::tests::{display_settings_map_to_window_mode_present_mode_and_ui_scale, apply_updates_primary_window_and_ui_scale_without_restart, audio_settings_drive_global_volume}`, `camera::tests::camera_tuning_scales_pan_and_inverts_zoom`.
+
+#### `HU-PER-080` — Main Menu Continue & Load Game Slot Browser
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player on the Main Menu, **I want** `Continue` to launch the newest valid save and a `Load Game` screen listing slots with metadata, Load, and confirmed Delete actions, **so that** I can manage and resume campaigns effortlessly.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::Home` or `MenuScreen::LoadGame`,  
+    **When** `SaveCatalog` populates the UI,  
+    **Then** `Continue` and `Load Game` enable when valid saves exist, `Load Game` displays slot name, planet, tick, credits, building count, UTC timestamp, `MOD MISMATCH` badge if incompatible, two-click `Delete` confirmation, and surfaces any unreadable/corrupt count or load failure on the menu toast banner.
+* **Traceability:** `crates/client_bevy/src/ui/save_browser.rs` (`LoadGameMenuRoot`, `spawn_load_game_screen`), `crates/client_bevy/src/ui/main_menu.rs`, `crates/client_bevy/src/ui/mod.rs` (`menu_toast_banner_bundle`), tests `ui::save_browser::tests::{load_screen_lists_slot_metadata_and_loads_selected_slot, delete_requires_confirmation_and_refreshes_catalog}`, `ui::main_menu::tests::{home_continue_disables_without_saves_and_loads_latest_save_when_present, home_continue_corrupt_newest_shows_banner_and_stays_in_menu}`, `brp-visual-smoke`.
+
+#### `HU-PER-090` — Pause Menu Save Game & In-Place Solo Load Panels
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player in a session, **I want** to save my game from the Pause menu (Solo or Host) with overwrite confirmation and load saves in-place (Solo only), **so that** I can checkpoint or reload without leaving the client.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `PlayState::Paused` in Solo or Host mode,  
+    **When** opening **Save Game**,  
+    **Then** a `TextField` prefilled with `<planet>_t<tick>` and clickable existing slots allow saving (reading `AuthoritativeSimWorld::world()` in Host, `LocalSimWorld::world()` in Solo) with two-click overwrite confirmation; in Join mode **Save Game** is disabled (`HOST ONLY`).
+  * **Given** `PlayState::Paused` in Solo mode,  
+    **When** loading a slot from **Load Game**,  
+    **Then** `LocalSimWorld::replace_world` swaps the world cleanly, clears `PendingCommands`, emits `WorldReloaded` (recentering camera and resetting autosave), closes the sub-panel, and resumes `PlayState::Running`; in Host/Join mode **Load Game** is disabled (`SOLO ONLY`).
+* **Traceability:** `crates/client_bevy/src/ui/save_browser.rs` (`PauseSavePanelRoot`, `PauseLoadPanelRoot`), `crates/client_bevy/src/ui/pause_menu.rs` (`sync_pause_sub_panel`), `crates/client_bevy/src/sim.rs` (`LocalSimWorld::replace_world`), tests `ui::save_browser::tests::{pause_save_writes_named_slot_and_overwrite_requires_confirm, pause_load_replaces_world_in_place_bumps_epoch_and_resumes, save_disabled_in_join_and_load_disabled_in_coop}`, `brp-visual-smoke`.
+
+#### `HU-PER-100` — Shared Settings Screen (Main Menu & Pause Overlay)
+* **Epic:** `EP-PER` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player, **I want** the same Settings panel accessible from both the Main Menu and the Pause Menu with **Apply / Save**, **Reset to Defaults**, and **Back** (discard) actions, **so that** preferences can be tuned before or during play.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::Settings` or `PauseSubPanel::Settings`,  
+    **When** editing display, camera, gameplay autosave, audio, or multiplayer defaults in `SettingsDraft`,  
+    **Then** **Apply / Save** validates, commits to `UserSettings` (triggering live reactivity), and persists `settings.ron`; **Reset to Defaults** resets the draft and UI widgets; **Back** / `Esc` discards uncommitted changes cleanly.
+* **Traceability:** `crates/client_bevy/src/ui/settings_menu.rs` (`SettingsMenuRoot`, `SettingsDraft`, `spawn_pause_settings_panel`), tests `ui::settings_menu::tests::{apply_commits_draft_persists_and_triggers_live_apply, back_discards_draft_and_reset_loads_defaults_into_widgets}`, `brp-visual-smoke`.
+
+---
+
 ### Epic `EP-DEV`: Developer Observability & Non-Functional Requirements (`NFR-*`)
 
 #### `HU-DEV-010` — Feature-Gated Bevy Remote Protocol (`dev-brp`) Visual Smoke Inspection
@@ -456,7 +560,7 @@
 
 #### `NFR-REL-010` — Strict Crate Boundary Isolation & Read-Only Client Mirroring
 * **Category:** Maintainability / Modularity (ISO/IEC 25010) | **Scope:** Workspace (`Cargo.toml`, all crates) | **Status:** `Implemented & Verified`
-* **Specification:** `sim_core` shall maintain zero dependencies on `bevy`, `bevy_ecs_tilemap`, or `lightyear`; `server_headless` and `net_protocol` shall maintain zero rendering/windowing/audio dependencies; and `client_bevy` presentation/camera/input/HUD systems shall access `LocalSimWorld` exclusively through its immutable `.world(&self) -> &SimWorld` accessor, mutating world state solely via typed `PlayerCommand` dispatch or verified `WorldSnapshot` replacement.
+* **Specification:** `sim_core` shall maintain zero dependencies on `bevy`, `bevy_ecs_tilemap`, or `lightyear`; `server_headless` and `net_protocol` shall maintain zero rendering/windowing/audio dependencies; and `client_bevy` presentation/camera/input/HUD systems shall access `LocalSimWorld` exclusively through its immutable `.world(&self) -> &SimWorld` accessor, mutating world state solely via typed `PlayerCommand` dispatch or verified `LocalSimWorld::replace_world(...)` replacement.
 * **Verification:** Workspace `Cargo.toml` dependency manifests, private `LocalSimWorld::world` field visibility in `crates/client_bevy/src/sim.rs`, and `cargo check --workspace`.
 
 #### `NFR-SEC-010` — Memory Safety, Panic-Free Production Paths & Release BRP Exclusion
@@ -506,6 +610,16 @@
 | **`HU-NET-050`** | 50-Tick Checksums & JSONL Logging | `net_protocol/src/debug_jsonl.rs`, `server_headless`, `net.rs` | `debug_jsonl::tests::jsonl_logger_writes_valid_single_line_records`, `coop_lockstep` |
 | **`HU-NET-060`** | `ClientHello` Mod Hash & `JoinRejected` | `net_protocol/src/messages.rs`, `server_headless`, `client_bevy/src/net.rs` | `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot` |
 | **`HU-NET-070`** | Dynamic Session Spawn & Teardown | `client_bevy/src/{main,net}.rs`, `server_headless/src/lib.rs` | `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit` |
+| **`HU-PER-010`** | Cross-Platform User Data Dirs | `client_bevy/src/paths.rs` (`UserDirs`, `resolve_user_dirs`) | `paths::tests::*` |
+| **`HU-PER-020`** | Header-Only `SaveCatalog` Scan | `client_bevy/src/save_io.rs` (`scan_saves_dir`, `read_header_prefix`) | `save_io::tests::{catalog_sorts_*, header_scan_*}` |
+| **`HU-PER-030`** | Atomic Slot Write, Sanitize & Delete | `client_bevy/src/save_io.rs` (`SlotName`, `write_file_atomic`, `delete_slot`) | `save_io::tests::{slot_name_*, atomic_write_*, failed_atomic_*, delete_slot_*}` |
+| **`HU-PER-040`** | Verified Slot Load & Error Banner | `client_bevy/src/save_io.rs` (`load_slot`, `SaveIoError`) | `save_io::tests::{disk_round_trip_*, mod_mismatch_*}` |
+| **`HU-PER-050`** | Solo-Only Configurable Autosave | `client_bevy/src/save_io.rs` (`AutosaveTimer`, `run_autosave`) | `save_io::tests::autosave_writes_only_in_solo_running_ingame_and_respects_zero_interval` |
+| **`HU-PER-060`** | Versioned `UserSettings` (`settings.ron`) | `client_bevy/src/settings.rs` (`UserSettings`, `persist`) | `settings::tests::{settings_ron_*, partial_or_malformed_*, future_schema_*, persist_*}` |
+| **`HU-PER-070`** | Live Window, UI Scale, Camera & Audio | `client_bevy/src/{settings,camera}.rs` (`CameraTuning`, `UserSettingsPlugin`) | `settings::tests::{display_*, apply_*, audio_*}, camera::tests::*` |
+| **`HU-PER-080`** | Main Menu Continue & Load Browser | `client_bevy/src/ui/{save_browser,main_menu,mod}.rs` | `ui::save_browser::tests::{load_screen_*, delete_*}`, `brp-visual-smoke` |
+| **`HU-PER-090`** | Pause Save & In-Place Solo Load | `client_bevy/src/ui/{save_browser,pause_menu}.rs`, `sim.rs::replace_world` | `ui::save_browser::tests::{pause_save_*, pause_load_*, save_disabled_*}`, `brp-visual-smoke` |
+| **`HU-PER-100`** | Shared Settings Screen | `client_bevy/src/ui/settings_menu.rs` (`SettingsMenuRoot`, `SettingsDraft`) | `ui::settings_menu::tests::*`, `brp-visual-smoke` |
 | **`HU-DEV-010`** | Feature-Gated `dev-brp` Smoke Check | `client_bevy/src/main.rs`, `brp-visual-smoke/SKILL.md` | `cargo check -p client_bevy --features dev-brp` |
 | **`NFR-DET-010`** | Cross-Platform Determinism | `crates/sim_core`, `crates/net_protocol` | `sim-determinism-gate`, `sim_core/tests/parity.rs` |
 | **`NFR-REL-010`** | Crate Isolation & Read-Only Mirror | `Cargo.toml`, `client_bevy/src/sim.rs` | `cargo check --workspace` |

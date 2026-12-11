@@ -9,7 +9,7 @@ use sim_core::{BuildingKind, MILLI_UNIT, TilePos as SimTilePos};
 use crate::input::SelectedTool;
 use crate::map::HoveredTile;
 use crate::net::{NetSessionState, SyncStatus};
-use crate::sim::{HudToast, LocalSimWorld};
+use crate::sim::{HudToast, LocalSimWorld, ToastKind};
 use crate::state::{AppState, InGameEnterSet};
 
 /// Marker component for the top-bar HUD container.
@@ -98,10 +98,8 @@ fn spawn_hud(
     );
     let initial_tool = format_tool_banner(selected.0);
     let (initial_net_text, initial_net_color) = format_net_status(session.as_deref());
-    let (initial_toast_vis, initial_toast_text) = match &toast.message {
-        Some(msg) => (Visibility::Visible, format!("! {msg}")),
-        None => (Visibility::Hidden, String::new()),
-    };
+    let (initial_toast_vis, initial_toast_text, toast_bg, toast_border, toast_text_color) =
+        toast_appearance(&toast);
 
     // Top-bar HUD: Planet name + Credits, active building tool, and top-right Peer/Sync status.
     commands.spawn((
@@ -162,7 +160,7 @@ fn spawn_hud(
         ],
     ));
 
-    // Brief error toast anchored just below the top bar (hidden until a command fails).
+    // Brief error/info toast anchored just below the top bar (hidden until triggered).
     commands.spawn((
         Name::new("ErrorToast"),
         ToastRoot,
@@ -177,8 +175,8 @@ fn spawn_hud(
             border_radius: BorderRadius::all(CornerRadius::circular(px(6.0))),
             ..default()
         },
-        BackgroundColor(Color::srgba(0.24, 0.06, 0.06, 0.92)),
-        BorderColor::all(Color::srgba(0.95, 0.35, 0.28, 0.95)),
+        BackgroundColor(toast_bg),
+        BorderColor::all(toast_border),
         children![(
             Name::new("ErrorToastText"),
             ToastText,
@@ -188,7 +186,7 @@ fn spawn_hud(
                 font_size: FontSize::Px(14.0),
                 ..default()
             },
-            TextColor(Color::srgb(1.0, 0.82, 0.78)),
+            TextColor(toast_text_color),
         )],
     ));
 
@@ -278,28 +276,53 @@ fn update_top_bar_net_status(
     color.0 = next_color;
 }
 
+fn toast_appearance(toast: &HudToast) -> (Visibility, String, Color, Color, Color) {
+    let (prefix, bg, border, text_color) = match toast.kind {
+        ToastKind::Error => (
+            "!",
+            Color::srgba(0.24, 0.06, 0.06, 0.92),
+            Color::srgba(0.95, 0.35, 0.28, 0.95),
+            Color::srgb(1.0, 0.82, 0.78),
+        ),
+        ToastKind::Info => (
+            ">",
+            Color::srgba(0.06, 0.16, 0.10, 0.92),
+            Color::srgba(0.45, 0.96, 0.58, 0.92),
+            Color::srgb(0.84, 0.98, 0.88),
+        ),
+    };
+    match &toast.message {
+        Some(msg) => (
+            Visibility::Visible,
+            format!("{prefix} {msg}"),
+            bg,
+            border,
+            text_color,
+        ),
+        None => (Visibility::Hidden, String::new(), bg, border, text_color),
+    }
+}
+
 fn update_error_toast(
     toast: Res<HudToast>,
-    mut root_q: Query<&mut Visibility, With<ToastRoot>>,
-    mut text_q: Query<&mut Text, With<ToastText>>,
+    mut root_q: Query<(&mut Visibility, &mut BackgroundColor, &mut BorderColor), With<ToastRoot>>,
+    mut text_q: Query<(&mut Text, &mut TextColor), With<ToastText>>,
 ) {
     if !toast.is_changed() {
         return;
     }
 
-    if let Ok(mut vis) = root_q.single_mut() {
-        *vis = if toast.message.is_some() {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
+    let (vis_val, label, bg_val, border_val, color_val) = toast_appearance(&toast);
+
+    if let Ok((mut vis, mut bg, mut border)) = root_q.single_mut() {
+        *vis = vis_val;
+        bg.0 = bg_val;
+        border.set_all(border_val);
     }
 
-    if let Ok(mut text) = text_q.single_mut() {
-        **text = match &toast.message {
-            Some(msg) => format!("! {msg}"),
-            None => String::new(),
-        };
+    if let Ok((mut text, mut text_color)) = text_q.single_mut() {
+        **text = label;
+        text_color.0 = color_val;
     }
 }
 

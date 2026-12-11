@@ -281,14 +281,14 @@ fn prepare_ingame_session(
     match &config.mode {
         SessionMode::Solo => {
             let world = config.world_source.build_world();
-            sim.replace_from_snapshot(world);
+            sim.replace_world(world);
             *session = NetSessionState::from_mode(SessionMode::Solo);
             logger.set_role(DesyncLogRole::Host);
             logger.set_peer_id("solo");
         }
         SessionMode::Host { bind_addr, name } => {
             let world = config.world_source.build_world();
-            sim.replace_from_snapshot(world.clone());
+            sim.replace_world(world.clone());
             *session = NetSessionState::from_mode(config.mode.clone());
             logger.set_role(DesyncLogRole::Host);
             logger.set_peer_id(name.clone());
@@ -522,7 +522,7 @@ fn recv_world_snapshots(
             match snapshot.restore_world() {
                 Ok(restored) => {
                     let snap_tick = restored.tick();
-                    sim.replace_from_snapshot(restored);
+                    sim.replace_world(restored);
                     session.local_player_id = Some(snapshot.assigned_player_id);
                     session.has_snapshot = true;
                     session.last_join_rejection = None;

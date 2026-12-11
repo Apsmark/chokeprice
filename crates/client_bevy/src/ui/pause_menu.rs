@@ -3,18 +3,32 @@
 
 use bevy::picking::Pickable;
 use bevy::prelude::*;
+use server_headless::AuthoritativeSimWorld;
 
-use crate::net::NetSessionState;
+use crate::net::{NetSessionState, SessionMode};
+use crate::paths::UserDirs;
+use crate::save_io::SaveCatalog;
+use crate::settings::UserSettings;
+use crate::sim::{HudToast, LocalSimWorld};
 use crate::state::{AppState, PlayState};
+use crate::ui::save_browser::{
+    SaveBrowserState, refresh_catalog_from_env, spawn_pause_load_panel, spawn_pause_save_panel,
+};
+use crate::ui::settings_menu::{SettingsDraft, spawn_pause_settings_panel};
 use crate::ui::widgets::{
     FocusedField, UiEscIntercepted, menu_button_bundle, panel_frame_bundle, screen_backdrop_bundle,
 };
-use crate::ui::{MenuLayout, UiKeyboardSet, UiTheme};
+use crate::ui::{MenuAction, MenuLayout, SavesRootDir, UiKeyboardSet, UiSyncSet, UiTheme};
 
 /// Root marker for the in-game pause overlay.
 #[derive(Component, Reflect, Default)]
 #[reflect(Component)]
 pub struct PauseMenuRoot;
+
+/// Marker on whichever Pause sub-panel (`SaveGame`, `LoadGame`, `Settings`) is currently spawned.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct PauseSubPanelRoot;
 
 /// Active sub-panel inside [`PlayState::Paused`] so `Esc` closes sub-panels before resuming.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +43,7 @@ pub enum PauseSubPanel {
 /// Register pause overlay spawning, `Esc` priority handling, and pause cleanup.
 pub(crate) fn register_pause_menu_plugin(app: &mut App) {
     app.register_type::<PauseMenuRoot>()
+        .register_type::<PauseSubPanelRoot>()
         .init_resource::<PauseSubPanel>()
         .add_systems(OnEnter(PlayState::Paused), spawn_pause_menu)
         .add_systems(OnExit(PlayState::Paused), reset_pause_state)
@@ -38,6 +53,12 @@ pub(crate) fn register_pause_menu_plugin(app: &mut App) {
             handle_pause_escape
                 .in_set(UiKeyboardSet::EscapeHandlers)
                 .run_if(in_state(AppState::InGame)),
+        )
+        .add_systems(
+            Update,
+            sync_pause_sub_panel
+                .in_set(UiSyncSet::DomainState)
+                .run_if(in_state(AppState::InGame).and_then(in_state(PlayState::Paused))),
         );
 }
 
@@ -75,7 +96,13 @@ fn spawn_pause_menu(
     layout: Res<MenuLayout>,
     session: Option<Res<NetSessionState>>,
 ) {
-    let is_networked = session.is_some_and(|s| s.is_networked());
+    let is_networked = session
+        .as_deref()
+        .is_some_and(NetSessionState::is_networked);
+    let is_join = matches!(
+        session.as_deref().map(|s| &s.mode),
+        Some(SessionMode::Join { .. })
+    );
     let (subtitle, subtitle_color) = if is_networked {
         (
             "Co-op Lockstep Active | Local input paused (network ticks active)",
@@ -129,12 +156,17 @@ fn spawn_pause_menu(
                 ));
 
                 for item in &layout.pause_items {
+                    let (disabled, badge) = match item.action {
+                        MenuAction::PauseSaveGame if is_join => (true, Some("HOST ONLY")),
+                        MenuAction::PauseLoadGame if is_networked => (true, Some("SOLO ONLY")),
+                        _ => (!item.enabled, item.badge.as_deref()),
+                    };
                     panel.spawn(menu_button_bundle(
                         format!("PauseMenuButton_{}", item.id),
                         item.label.clone(),
-                        item.badge.as_deref(),
+                        badge,
                         item.action.clone(),
-                        !item.enabled,
+                        disabled,
                         false,
                         percent(100),
                         &theme,
@@ -142,6 +174,75 @@ fn spawn_pause_menu(
                 }
             });
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_pause_sub_panel(
+    mut commands: Commands,
+    sub_panel: Res<PauseSubPanel>,
+    existing: Query<Entity, With<PauseSubPanelRoot>>,
+    mut pause_roots: Query<&mut Visibility, With<PauseMenuRoot>>,
+    theme: Res<UiTheme>,
+    mut focused: ResMut<FocusedField>,
+    saves_root: Option<Res<SavesRootDir>>,
+    user_dirs: Option<Res<UserDirs>>,
+    mut catalog: ResMut<SaveCatalog>,
+    mut browser_state: ResMut<SaveBrowserState>,
+    local_sim: Option<Res<LocalSimWorld>>,
+    auth_sim: Option<Res<AuthoritativeSimWorld>>,
+    session: Option<Res<NetSessionState>>,
+    settings: Res<UserSettings>,
+    mut settings_draft: ResMut<SettingsDraft>,
+    toast: Res<HudToast>,
+) {
+    if !sub_panel.is_changed() {
+        return;
+    }
+
+    for entity in &existing {
+        commands.entity(entity).try_despawn();
+    }
+    focused.0 = None;
+
+    let root_vis = if *sub_panel == PauseSubPanel::None {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for mut vis in &mut pause_roots {
+        *vis = root_vis;
+    }
+
+    match *sub_panel {
+        PauseSubPanel::None => {}
+        PauseSubPanel::SaveGame => {
+            refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+            *browser_state = SaveBrowserState::default();
+            spawn_pause_save_panel(
+                &mut commands,
+                &theme,
+                &catalog,
+                &browser_state,
+                local_sim.as_deref(),
+                auth_sim.as_deref(),
+                session.as_deref(),
+            );
+        }
+        PauseSubPanel::LoadGame => {
+            refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+            *browser_state = SaveBrowserState::default();
+            spawn_pause_load_panel(&mut commands, &theme, &catalog, &browser_state);
+        }
+        PauseSubPanel::Settings => {
+            spawn_pause_settings_panel(
+                &mut commands,
+                &theme,
+                &settings,
+                &mut settings_draft,
+                &toast,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

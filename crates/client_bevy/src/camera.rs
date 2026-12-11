@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use bevy_ecs_tilemap::prelude::TilePos;
 
 use crate::map::{map_size_from_world, tile_center_world};
+use crate::save_io::WorldReloaded;
 use crate::sim::LocalSimWorld;
 use crate::state::{AppState, InGameEnterSet, PlayState};
 
@@ -46,17 +47,57 @@ impl CameraController {
     }
 }
 
+/// Live camera tuning values driven by `UserSettings::controls`.
+#[derive(Resource, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Resource)]
+pub struct CameraTuning {
+    pub pan_speed_mult: f32,
+    pub zoom_sensitivity: f32,
+    pub invert_zoom: bool,
+}
+
+impl Default for CameraTuning {
+    fn default() -> Self {
+        Self {
+            pan_speed_mult: 1.0,
+            zoom_sensitivity: 1.0,
+            invert_zoom: false,
+        }
+    }
+}
+
+/// Compute the next clamped zoom target from scroll wheel lines and [`CameraTuning`].
+#[must_use]
+pub fn next_zoom_target(current_target: f32, scroll_lines: f32, tuning: &CameraTuning) -> f32 {
+    let signed_lines = if tuning.invert_zoom {
+        -scroll_lines
+    } else {
+        scroll_lines
+    };
+    let factor = ZOOM_STEP_FACTOR.powf(signed_lines * tuning.zoom_sensitivity);
+    (current_target * factor).clamp(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+}
+
 /// Plugin spawning and driving `MainCamera`.
 pub struct CameraControlsPlugin;
 
 impl Plugin for CameraControlsPlugin {
     fn build(&self, app: &mut App) {
+        if app.world().get_resource::<CameraTuning>().is_none() {
+            app.init_resource::<CameraTuning>();
+        }
         app.register_type::<MainCamera>()
             .register_type::<CameraController>()
+            .register_type::<CameraTuning>()
             .add_systems(Startup, spawn_camera)
             .add_systems(
                 OnEnter(AppState::InGame),
                 recenter_camera_on_enter.in_set(InGameEnterSet::SpawnView),
+            )
+            .add_systems(
+                Update,
+                recenter_camera_on_enter
+                    .run_if(in_state(AppState::InGame).and_then(on_message::<WorldReloaded>)),
             )
             .add_systems(
                 Update,
@@ -109,6 +150,7 @@ pub fn camera_controls(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     mouse_scroll: Res<AccumulatedMouseScroll>,
+    tuning: Res<CameraTuning>,
     mut camera_q: Query<(&mut Transform, &mut Projection, &mut CameraController), With<MainCamera>>,
 ) {
     let Ok((mut transform, mut projection, mut controller)) = camera_q.single_mut() else {
@@ -137,7 +179,7 @@ pub fn camera_controls(
     }
     if pan_dir != Vec2::ZERO {
         controller.target_translation +=
-            pan_dir.normalize() * KEYBOARD_PAN_SPEED * ortho.scale * dt;
+            pan_dir.normalize() * KEYBOARD_PAN_SPEED * tuning.pan_speed_mult * ortho.scale * dt;
     }
 
     // Middle-mouse drag pan: direct 1:1 grab feel locked to the dragged point.
@@ -154,8 +196,7 @@ pub fn camera_controls(
             MouseScrollUnit::Line => mouse_scroll.delta.y,
             MouseScrollUnit::Pixel => mouse_scroll.delta.y / PIXEL_SCROLL_DIVISOR,
         };
-        controller.target_scale = (controller.target_scale * ZOOM_STEP_FACTOR.powf(lines))
-            .clamp(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
+        controller.target_scale = next_zoom_target(controller.target_scale, lines, &tuning);
     }
 
     // Frame-rate-independent exponential smoothing while preserving camera Z.
@@ -166,4 +207,39 @@ pub fn camera_controls(
     transform.translation.y = next_xy.y;
 
     ortho.scale = ortho.scale.lerp(controller.target_scale, smooth);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_tuning_scales_pan_and_inverts_zoom() {
+        let normal = CameraTuning {
+            pan_speed_mult: 1.5,
+            zoom_sensitivity: 2.0,
+            invert_zoom: false,
+        };
+        let zoomed_in = next_zoom_target(1.0, 1.0, &normal);
+        assert!(zoomed_in < 1.0);
+
+        let default_tuning = CameraTuning::default();
+        let default_zoomed_in = next_zoom_target(1.0, 1.0, &default_tuning);
+        assert!(zoomed_in < default_zoomed_in);
+
+        let inverted = CameraTuning {
+            invert_zoom: true,
+            ..normal
+        };
+        let zoomed_out = next_zoom_target(1.0, 1.0, &inverted);
+        assert!(zoomed_out > 1.0);
+        assert_eq!(
+            next_zoom_target(MIN_ZOOM_SCALE, 10.0, &default_tuning),
+            MIN_ZOOM_SCALE
+        );
+        assert_eq!(
+            next_zoom_target(MAX_ZOOM_SCALE, -10.0, &default_tuning),
+            MAX_ZOOM_SCALE
+        );
+    }
 }

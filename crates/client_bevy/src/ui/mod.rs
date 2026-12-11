@@ -3,6 +3,8 @@
 
 pub mod main_menu;
 pub mod pause_menu;
+pub mod save_browser;
+pub mod settings_menu;
 pub mod widgets;
 
 use core::fmt;
@@ -10,10 +12,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontSource};
 use serde::{Deserialize, Serialize};
 
+use crate::save_io::{SaveCatalog, WorldReloaded};
+use crate::settings::UserSettings;
+use crate::sim::{HudToast, ToastKind};
 use crate::state::MenuScreen;
 
 /// Relative path under `assets/` for the declarative UI theme.
@@ -61,6 +67,33 @@ pub(crate) enum UiSyncSet {
     WidgetAppearance,
 }
 
+/// Actions targeting the Save/Load browser and Pause Save/Load panels.
+#[derive(Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum SaveMenuAction {
+    LoadSlot(String),
+    ArmDelete(String),
+    ConfirmDelete(String),
+    PickSlotForSave(String),
+    SaveFromField,
+    ConfirmOverwrite,
+}
+
+/// Settings fields edited via cyclic `prev` / `next` buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum SettingsCycleField {
+    WindowMode,
+    Resolution,
+}
+
+/// Actions targeting the shared Settings screen / Pause Settings sub-panel.
+#[derive(Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum SettingsMenuAction {
+    Cycle(SettingsCycleField, i8),
+    Apply,
+    ResetDefaults,
+    Back,
+}
+
 /// Buffered UI action message emitted by menu buttons and widget observers.
 #[derive(Message, Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum MenuAction {
@@ -76,6 +109,116 @@ pub enum MenuAction {
     ClosePauseSubPanel,
     ReturnToMainMenu,
     ExitToDesktop,
+    Saves(SaveMenuAction),
+    Settings(SettingsMenuAction),
+}
+
+/// Marker for menu toast banners rendered inside Main Menu screens.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct MenuToastBanner;
+
+/// Marker for the text inside a [`MenuToastBanner`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct MenuToastBannerText;
+
+pub(crate) fn menu_toast_banner_appearance(
+    toast: &HudToast,
+    theme: &UiTheme,
+) -> (Display, Visibility, String, Color, Color, Color) {
+    let (prefix, bg, border, text_color) = match toast.kind {
+        ToastKind::Error => (
+            "!",
+            Color::srgba(0.24, 0.06, 0.06, 0.92),
+            theme.accent_danger.to_color(),
+            Color::srgb(1.0, 0.82, 0.78),
+        ),
+        ToastKind::Info => (
+            ">",
+            Color::srgba(0.06, 0.16, 0.10, 0.92),
+            theme.accent_ok.to_color(),
+            Color::srgb(0.84, 0.98, 0.88),
+        ),
+    };
+    match &toast.message {
+        Some(msg) => (
+            Display::Flex,
+            Visibility::Visible,
+            format!("{prefix} {msg}"),
+            bg,
+            border,
+            text_color,
+        ),
+        None => (
+            Display::None,
+            Visibility::Hidden,
+            String::new(),
+            bg,
+            border,
+            text_color,
+        ),
+    }
+}
+
+/// Build a menu toast banner node as a child of a Main Menu screen root.
+pub(crate) fn menu_toast_banner_bundle(theme: &UiTheme, toast: &HudToast) -> impl Bundle {
+    let (display, vis, label, bg, border, text_color) = menu_toast_banner_appearance(toast, theme);
+    (
+        Name::new("MenuToastBanner"),
+        MenuToastBanner,
+        vis,
+        Node {
+            display,
+            width: percent(100),
+            padding: UiRect::axes(px(12.0), px(7.0)),
+            border: UiRect::all(px(theme.border_width_px)),
+            border_radius: BorderRadius::all(CornerRadius::circular(px(theme.corner_radius_px))),
+            ..default()
+        },
+        BackgroundColor(bg),
+        BorderColor::all(border),
+        Pickable::IGNORE,
+        children![(
+            Name::new("MenuToastBannerText"),
+            MenuToastBannerText,
+            Text::new(label),
+            theme.text_font(theme.font_size_small_px),
+            TextColor(text_color),
+            Pickable::IGNORE,
+        )],
+    )
+}
+
+fn sync_menu_toast_banners(
+    toast: Res<HudToast>,
+    theme: Res<UiTheme>,
+    mut banner_q: Query<
+        (
+            &mut Node,
+            &mut Visibility,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        With<MenuToastBanner>,
+    >,
+    mut text_q: Query<(&mut Text, &mut TextColor), With<MenuToastBannerText>>,
+) {
+    if !toast.is_changed() {
+        return;
+    }
+    let (next_display, next_vis, next_label, next_bg, next_border, next_color) =
+        menu_toast_banner_appearance(&toast, &theme);
+    for (mut node, mut vis, mut bg, mut border) in &mut banner_q {
+        node.display = next_display;
+        *vis = next_vis;
+        bg.0 = next_bg;
+        border.set_all(next_border);
+    }
+    for (mut text, mut color) in &mut text_q {
+        **text = next_label.clone();
+        color.0 = next_color;
+    }
 }
 
 /// Behavior for menu items that require save files when none exist.
@@ -365,9 +508,9 @@ impl Default for MenuLayout {
                     id: "load_game".to_owned(),
                     label: "Load Game".to_owned(),
                     action: MenuAction::OpenScreen(MenuScreen::LoadGame),
-                    enabled: false,
-                    badge: Some("PHASE 4".to_owned()),
-                    requires_saves: false,
+                    enabled: true,
+                    badge: None,
+                    requires_saves: true,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
                 MenuItemSpec {
@@ -392,8 +535,8 @@ impl Default for MenuLayout {
                     id: "settings".to_owned(),
                     label: "Settings".to_owned(),
                     action: MenuAction::OpenScreen(MenuScreen::Settings),
-                    enabled: false,
-                    badge: Some("PHASE 5".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -430,8 +573,8 @@ impl Default for MenuLayout {
                     id: "save_game".to_owned(),
                     label: "Save Game".to_owned(),
                     action: MenuAction::PauseSaveGame,
-                    enabled: false,
-                    badge: Some("PHASE 4".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -439,8 +582,8 @@ impl Default for MenuLayout {
                     id: "load_game".to_owned(),
                     label: "Load Game".to_owned(),
                     action: MenuAction::PauseLoadGame,
-                    enabled: false,
-                    badge: Some("PHASE 4".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -448,8 +591,8 @@ impl Default for MenuLayout {
                     id: "settings".to_owned(),
                     label: "Settings".to_owned(),
                     action: MenuAction::PauseSettings,
-                    enabled: false,
-                    badge: Some("PHASE 5".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -555,12 +698,24 @@ impl Plugin for MenuUiPlugin {
         if app.world().get_resource::<SavesRootDir>().is_none() {
             app.insert_resource(SavesRootDir::default());
         }
+        if app.world().get_resource::<SaveCatalog>().is_none() {
+            app.init_resource::<SaveCatalog>();
+        }
+        if app.world().get_resource::<UserSettings>().is_none() {
+            app.init_resource::<UserSettings>();
+        }
+
+        if !app.world().contains_resource::<Messages<WorldReloaded>>() {
+            app.add_message::<WorldReloaded>();
+        }
 
         let theme = UiTheme::load_or_default(&assets_dir);
         let layout = MenuLayout::load_or_default(&assets_dir);
 
         app.insert_resource(theme)
             .insert_resource(layout)
+            .register_type::<MenuToastBanner>()
+            .register_type::<MenuToastBannerText>()
             .add_message::<MenuAction>()
             .register_type::<MenuAction>()
             .configure_sets(
@@ -583,11 +738,17 @@ impl Plugin for MenuUiPlugin {
                 (UiSyncSet::DomainState, UiSyncSet::WidgetAppearance)
                     .chain()
                     .in_set(UiSystemSet::SyncVisuals),
+            )
+            .add_systems(
+                Update,
+                sync_menu_toast_banners.in_set(UiSyncSet::WidgetAppearance),
             );
 
         widgets::register_widget_plugin(app);
         main_menu::register_main_menu_plugin(app);
         pause_menu::register_pause_menu_plugin(app);
+        save_browser::register_save_browser_plugin(app);
+        settings_menu::register_settings_menu_plugin(app);
     }
 }
 

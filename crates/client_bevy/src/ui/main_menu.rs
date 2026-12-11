@@ -10,20 +10,23 @@ use bevy::app::AppExit;
 use bevy::ecs::system::SystemParam;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
-use sim_core::{PlanetProfile, SaveHeader, decode_save, peek_header};
+use sim_core::PlanetProfile;
 
 use crate::hud::format_milli;
-use crate::net::{NetShutdownQueries, shutdown_active_network_session};
+use crate::net::{NetShutdownQueries, SessionMode, shutdown_active_network_session};
+use crate::paths::UserDirs;
+use crate::save_io::SaveCatalog;
 use crate::sim::HudToast;
-use crate::state::{ActiveSessionConfig, AppState, MenuScreen, PlayState, SessionWorldSource};
+use crate::state::{ActiveSessionConfig, AppState, MenuScreen, PlayState};
 use crate::ui::pause_menu::PauseSubPanel;
+use crate::ui::save_browser::refresh_catalog_from_env;
 use crate::ui::widgets::{
     ButtonSelected, FocusedField, InputFilter, TextField, TextFieldValueText, UiEscIntercepted,
     menu_button_bundle, panel_frame_bundle, screen_backdrop_bundle, text_field_bundle,
 };
 use crate::ui::{
     AssetsRootDir, MenuAction, MenuLayout, SavesRootDir, UiKeyboardSet, UiSyncSet, UiSystemSet,
-    UiTheme, UnavailableBehavior,
+    UiTheme, UnavailableBehavior, menu_toast_banner_bundle,
 };
 
 const SEED_FIELD_ID: &str = "new_game_seed";
@@ -92,7 +95,6 @@ pub(crate) struct MenuDispatchCtx<'w, 's> {
     next_menu_screen: Option<ResMut<'w, NextState<MenuScreen>>>,
     next_play_state: Option<ResMut<'w, NextState<PlayState>>>,
     session_config: ResMut<'w, ActiveSessionConfig>,
-    saves_dir: Res<'w, SavesRootDir>,
     new_game: ResMut<'w, NewGameState>,
     pause_sub_panel: ResMut<'w, PauseSubPanel>,
     focused: ResMut<'w, FocusedField>,
@@ -115,10 +117,8 @@ pub(crate) fn register_main_menu_plugin(app: &mut App) {
         .add_systems(OnEnter(MenuScreen::NewGame), spawn_new_game_menu)
         .add_systems(OnExit(MenuScreen::NewGame), clear_menu_focus)
         .add_systems(OnEnter(MenuScreen::About), spawn_about_menu)
-        .add_systems(OnEnter(MenuScreen::LoadGame), spawn_placeholder_screen)
         .add_systems(OnEnter(MenuScreen::Multiplayer), spawn_placeholder_screen)
         .add_systems(OnEnter(MenuScreen::Mods), spawn_placeholder_screen)
-        .add_systems(OnEnter(MenuScreen::Settings), spawn_placeholder_screen)
         .add_systems(OnExit(AppState::MainMenu), clear_menu_focus)
         .add_systems(
             Update,
@@ -145,27 +145,13 @@ fn clear_menu_focus(mut focused: ResMut<FocusedField>) {
 }
 
 /// Return the newest valid `.cpsave` path and header inside `saves_dir`, if any.
-pub fn find_latest_valid_save(saves_dir: &Path) -> Option<(PathBuf, SaveHeader)> {
-    let entries = fs::read_dir(saves_dir).ok()?;
-    let mut candidates: Vec<(PathBuf, SaveHeader)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("cpsave") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if let Ok(header) = peek_header(&bytes) {
-            candidates.push((path, header));
-        }
-    }
-
-    candidates.into_iter().max_by(|(p_a, h_a), (p_b, h_b)| {
-        h_a.saved_unix_secs
-            .cmp(&h_b.saved_unix_secs)
-            .then_with(|| p_a.cmp(p_b))
-    })
+#[cfg(test)]
+pub fn find_latest_valid_save(saves_dir: &Path) -> Option<(PathBuf, sim_core::SaveHeader)> {
+    crate::save_io::scan_saves_dir(saves_dir, &[])
+        .entries
+        .into_iter()
+        .next()
+        .map(|entry| (entry.path, entry.header))
 }
 
 /// Discover valid planet profiles from `assets/planets/*.ron` plus optional mod planet directories.
@@ -229,18 +215,28 @@ fn scan_planet_dir(dir: &Path, source_label: &str, by_id: &mut BTreeMap<String, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_home_menu(
     mut commands: Commands,
     theme: Res<UiTheme>,
     layout: Res<MenuLayout>,
-    saves_dir: Res<SavesRootDir>,
+    saves_root: Option<Res<SavesRootDir>>,
+    user_dirs: Option<Res<UserDirs>>,
+    mut catalog: ResMut<SaveCatalog>,
+    toast: Res<HudToast>,
 ) {
-    let latest_save = find_latest_valid_save(&saves_dir.0);
-    let saves_exist = latest_save.is_some();
+    refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+    let latest_save = catalog.newest().map(|e| (&e.path, &e.header));
+    let saves_exist = catalog.has_saves();
     let footer_copy = match &latest_save {
         Some((_, hdr)) => format!(
             "Latest Save: {}  |  {} (Tick {})",
             hdr.save_name, hdr.planet_name, hdr.tick.0
+        ),
+        None if !catalog.invalid.is_empty() => format!(
+            "Apsmark / Chokeprice | v{} | {} corrupt save(s) skipped",
+            env!("CARGO_PKG_VERSION"),
+            catalog.invalid.len()
         ),
         None => format!(
             "Apsmark / Chokeprice | v{} | Ready to deploy",
@@ -287,6 +283,8 @@ fn spawn_home_menu(
                     BackgroundColor(theme.panel_border.to_color()),
                     Pickable::IGNORE,
                 ));
+
+                panel.spawn(menu_toast_banner_bundle(&theme, &toast));
 
                 for item in &layout.main_items {
                     let missing_saves = item.requires_saves && !saves_exist;
@@ -695,10 +693,6 @@ fn spawn_placeholder_screen(
 ) {
     let active = *screen.get();
     let (heading, summary) = match active {
-        MenuScreen::LoadGame => (
-            "LOAD GAME",
-            "Save browser and .cpsave slot loader arrive in Phase 4.",
-        ),
         MenuScreen::Multiplayer => (
             "MULTIPLAYER",
             "Host / Join co-op lobby UI arrives in Phase 5.",
@@ -707,11 +701,11 @@ fn spawn_placeholder_screen(
             "MOD MANAGER",
             "RON mod load-order and mod_set_hash browser arrive in Phase 6.",
         ),
-        MenuScreen::Settings => (
-            "SETTINGS",
-            "Display, camera, and audio preferences arrive in Phase 5.",
-        ),
-        MenuScreen::Home | MenuScreen::NewGame | MenuScreen::About => return,
+        MenuScreen::Home
+        | MenuScreen::NewGame
+        | MenuScreen::LoadGame
+        | MenuScreen::Settings
+        | MenuScreen::About => return,
     };
 
     commands
@@ -773,7 +767,7 @@ fn dispatch_menu_actions(
 ) {
     for action in actions.read() {
         match action {
-            MenuAction::ContinueLatestSave => handle_continue_latest_save(&mut ctx),
+            MenuAction::ContinueLatestSave | MenuAction::Saves(_) | MenuAction::Settings(_) => {}
             MenuAction::OpenScreen(screen) => {
                 ctx.focused.0 = None;
                 if *ctx.app_state.get() == AppState::MainMenu
@@ -806,8 +800,21 @@ fn dispatch_menu_actions(
                     next.set_if_different(PlayState::Running);
                 }
             }
-            MenuAction::PauseSaveGame => *ctx.pause_sub_panel = PauseSubPanel::SaveGame,
-            MenuAction::PauseLoadGame => *ctx.pause_sub_panel = PauseSubPanel::LoadGame,
+            MenuAction::PauseSaveGame => {
+                let is_join = matches!(net.session.mode, SessionMode::Join { .. });
+                if is_join {
+                    ctx.toast.error("Only the Host or Solo player can save");
+                } else {
+                    *ctx.pause_sub_panel = PauseSubPanel::SaveGame;
+                }
+            }
+            MenuAction::PauseLoadGame => {
+                if net.session.is_networked() {
+                    ctx.toast.error("Load Game is only available in Solo mode");
+                } else {
+                    *ctx.pause_sub_panel = PauseSubPanel::LoadGame;
+                }
+            }
             MenuAction::PauseSettings => *ctx.pause_sub_panel = PauseSubPanel::Settings,
             MenuAction::ClosePauseSubPanel => *ctx.pause_sub_panel = PauseSubPanel::None,
             MenuAction::ReturnToMainMenu => {
@@ -821,30 +828,6 @@ fn dispatch_menu_actions(
                 shutdown_active_network_session(&mut commands, &mut net);
                 ctx.app_exit.write(AppExit::Success);
             }
-        }
-    }
-}
-
-fn handle_continue_latest_save(ctx: &mut MenuDispatchCtx<'_, '_>) {
-    let Some((path, _)) = find_latest_valid_save(&ctx.saves_dir.0) else {
-        ctx.toast.show("No valid .cpsave files found");
-        return;
-    };
-    let Ok(bytes) = fs::read(&path) else {
-        ctx.toast
-            .show(format!("Failed to read save at {}", path.display()));
-        return;
-    };
-    match decode_save(&bytes) {
-        Ok((_header, world)) => {
-            let mut config = ActiveSessionConfig::solo_profile(world.profile().clone());
-            config.world_source = SessionWorldSource::PreloadedWorld(Box::new(world));
-            *ctx.session_config = config;
-            ctx.focused.0 = None;
-            ctx.next_app_state.set_if_different(AppState::InGame);
-        }
-        Err(err) => {
-            ctx.toast.show(format!("Corrupt save: {err}"));
         }
     }
 }
@@ -973,7 +956,7 @@ mod tests {
     use bevy::state::app::StatesPlugin;
     use net_protocol::{DesyncLogRole, JsonlDesyncLogger};
 
-    use crate::state::StatePlugin;
+    use crate::state::{SessionWorldSource, StatePlugin};
 
     fn sample_profile(id: &str, name: &str, seed: u64) -> PlanetProfile {
         PlanetProfile {
@@ -1186,6 +1169,62 @@ mod tests {
             panic!("expected PreloadedWorld session source");
         };
         assert_eq!(loaded.tick().0, 3);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn home_continue_corrupt_newest_shows_banner_and_stays_in_menu() {
+        let temp_root = test_temp_dir("corrupt_continue");
+        let saves_dir = temp_root.join("saves");
+        fs::create_dir_all(&saves_dir).expect("create saves dir");
+
+        let profile = sample_profile("mars_corrupt", "Mars Corrupt", 101);
+        let mut world = sim_core::SimWorld::new(profile.clone());
+        world.step();
+        let mut bytes =
+            sim_core::encode_save(&world, "Damaged Colony", 1_700_000_999, &[]).expect("encode");
+        let last = bytes.last_mut().expect("non-empty");
+        *last ^= 0xFF;
+        fs::write(saves_dir.join("damaged.cpsave"), &bytes).expect("write damaged save");
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StatesPlugin, bevy::input::InputPlugin))
+            .insert_resource(AssetsRootDir(temp_root.clone()))
+            .insert_resource(SavesRootDir(saves_dir))
+            .insert_resource(JsonlDesyncLogger::disabled(DesyncLogRole::Host, "test"))
+            .insert_resource(ActiveSessionConfig::solo_profile(profile))
+            .init_resource::<HudToast>()
+            .init_resource::<crate::net::NetSessionState>()
+            .add_plugins((
+                StatePlugin {
+                    initial_state: AppState::MainMenu,
+                },
+                crate::ui::MenuUiPlugin,
+            ));
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        app.world_mut()
+            .write_message(MenuAction::ContinueLatestSave);
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        let toast = app.world().resource::<HudToast>();
+        assert!(toast.message.is_some());
+        assert_eq!(toast.kind, crate::sim::ToastKind::Error);
+
+        let banner_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<crate::ui::MenuToastBanner>>()
+            .single(app.world())
+            .expect("MenuToastBanner exists on Home");
+        assert_eq!(*banner_vis, Visibility::Visible);
 
         let _ = fs::remove_dir_all(&temp_root);
     }

@@ -7,6 +7,7 @@ use bevy::prelude::*;
 use sim_core::{CommandError, PlayerCommand, PlayerId, SimWorld, TICKS_PER_SECOND, Tick};
 
 use crate::net::SessionMode;
+use crate::save_io::WorldReloaded;
 use crate::state::{AppState, PlayState};
 
 /// Relative path under `assets/` for the prototype planet profile.
@@ -48,7 +49,7 @@ impl LocalSimWorld {
         self.snapshot_epoch
     }
 
-    pub(crate) fn replace_from_snapshot(&mut self, world: SimWorld) {
+    pub(crate) fn replace_world(&mut self, world: SimWorld) {
         self.world = world;
         self.snapshot_epoch = self.snapshot_epoch.saturating_add(1);
     }
@@ -102,16 +103,39 @@ impl PendingCommands {
     }
 }
 
-/// Ephemeral error toast state displayed beneath the top-bar HUD.
+/// Visual severity for [`HudToast`] banners.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastKind {
+    #[default]
+    Error,
+    Info,
+}
+
+/// Ephemeral toast state displayed beneath the top-bar HUD and on menu toast banners.
 #[derive(Resource, Default, Debug)]
 pub struct HudToast {
     pub message: Option<String>,
+    pub kind: ToastKind,
     pub remaining_secs: f32,
 }
 
 impl HudToast {
+    /// Display an error toast (alias for [`Self::error`]).
     pub fn show(&mut self, message: impl Into<String>) {
+        self.error(message);
+    }
+
+    /// Display an error toast for [`TOAST_DURATION_SECS`].
+    pub fn error(&mut self, message: impl Into<String>) {
         self.message = Some(message.into());
+        self.kind = ToastKind::Error;
+        self.remaining_secs = TOAST_DURATION_SECS;
+    }
+
+    /// Display an informational toast for [`TOAST_DURATION_SECS`].
+    pub fn info(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.kind = ToastKind::Info;
         self.remaining_secs = TOAST_DURATION_SECS;
     }
 }
@@ -140,8 +164,16 @@ impl Plugin for SimPlugin {
                 ),
             )
             .add_systems(Update, tick_toast_timer)
+            .add_systems(
+                Update,
+                clear_pending_on_reload.run_if(on_message::<WorldReloaded>),
+            )
             .add_systems(OnExit(AppState::InGame), cleanup_sim_on_exit);
     }
+}
+
+fn clear_pending_on_reload(mut pending: ResMut<PendingCommands>) {
+    pending.clear();
 }
 
 fn cleanup_sim_on_exit(mut pending: ResMut<PendingCommands>, mut toast: ResMut<HudToast>) {
@@ -149,7 +181,7 @@ fn cleanup_sim_on_exit(mut pending: ResMut<PendingCommands>, mut toast: ResMut<H
     *toast = HudToast::default();
 }
 
-fn is_solo_mode(session: Option<Res<crate::net::NetSessionState>>) -> bool {
+pub(crate) fn is_solo_mode(session: Option<Res<crate::net::NetSessionState>>) -> bool {
     session.is_none_or(|state| matches!(state.mode, SessionMode::Solo))
 }
 

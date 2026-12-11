@@ -8,6 +8,9 @@ mod hud;
 mod input;
 mod map;
 mod net;
+mod paths;
+mod save_io;
+mod settings;
 mod sim;
 mod state;
 mod ui;
@@ -36,6 +39,9 @@ use crate::hud::HudPlugin;
 use crate::input::InputPlugin;
 use crate::map::IsometricMapPlugin;
 use crate::net::ClientNetPlugin;
+use crate::paths::UserDirs;
+use crate::save_io::PersistencePlugin;
+use crate::settings::{UserSettings, UserSettingsPlugin};
 use crate::sim::{LocalSimWorld, PLANET_PROFILE_ASSET_PATH, SimPlugin};
 use crate::state::{ActiveSessionConfig, AppState, StatePlugin};
 use crate::ui::{AssetsRootDir, MenuUiPlugin, SavesRootDir};
@@ -106,6 +112,8 @@ pub(crate) fn configure_client_gameplay_app(
             AuthoritativeServerPlugin,
             StatePlugin { initial_state },
             SimPlugin,
+            PersistencePlugin,
+            UserSettingsPlugin,
             ClientNetPlugin,
             InputPlugin,
             CameraControlsPlugin,
@@ -179,6 +187,9 @@ fn main() -> ExitCode {
     };
     let window_title = cli.window_title();
     let assets_file_path = assets_dir.to_string_lossy().into_owned();
+    let user_dirs = UserDirs::resolve_current();
+    let user_settings = UserSettings::load_or_default(&user_dirs.settings_file());
+    let (res_w, res_h) = user_settings.display.resolution;
 
     let mut app = App::new();
 
@@ -190,7 +201,9 @@ fn main() -> ExitCode {
         .set(WindowPlugin {
             primary_window: Some(Window {
                 title: window_title,
-                resolution: WindowResolution::new(1280, 720),
+                mode: user_settings.display.window_mode.to_window_mode(),
+                present_mode: user_settings.display.to_present_mode(),
+                resolution: WindowResolution::new(res_w, res_h),
                 ..default()
             }),
             ..default()
@@ -202,7 +215,9 @@ fn main() -> ExitCode {
 
     app.insert_resource(ClearColor(CLEAR_COLOR))
         .insert_resource(AssetsRootDir(assets_dir))
-        .insert_resource(SavesRootDir::default())
+        .insert_resource(SavesRootDir(user_dirs.saves_dir.clone()))
+        .insert_resource(user_dirs)
+        .insert_resource(user_settings)
         .add_plugins((default_plugins, TilemapPlugin));
 
     configure_client_gameplay_app(&mut app, initial_state, session_config, logger);
@@ -245,6 +260,8 @@ mod tests {
         AboutMenuRoot, MainMenuRoot, NewGameMenuRoot, PlaceholderScreenRoot,
     };
     use crate::ui::pause_menu::PauseMenuRoot;
+    use crate::ui::save_browser::{LoadGameMenuRoot, PauseLoadPanelRoot, PauseSavePanelRoot};
+    use crate::ui::settings_menu::SettingsMenuRoot;
 
     fn test_profile() -> PlanetProfile {
         PlanetProfile {
@@ -374,9 +391,13 @@ mod tests {
         // non-resource entity belongs to MainMenuRoot's UI tree.
         assert_eq!(count_with::<MainMenuRoot>(app), 1);
         assert_eq!(count_with::<NewGameMenuRoot>(app), 0);
+        assert_eq!(count_with::<LoadGameMenuRoot>(app), 0);
+        assert_eq!(count_with::<SettingsMenuRoot>(app), 0);
         assert_eq!(count_with::<AboutMenuRoot>(app), 0);
         assert_eq!(count_with::<PlaceholderScreenRoot>(app), 0);
         assert_eq!(count_with::<PauseMenuRoot>(app), 0);
+        assert_eq!(count_with::<PauseSavePanelRoot>(app), 0);
+        assert_eq!(count_with::<PauseLoadPanelRoot>(app), 0);
 
         let menu_root = app
             .world_mut()
@@ -707,6 +728,44 @@ mod tests {
             home_menu_entity_count,
         );
         assert_eq!(active_resource_names(&mut app), menu_active_resources);
+        assert_eq!(
+            app.world().entities().count_spawned(),
+            post_host_total_entities
+        );
+
+        // 6. MainMenu sub-screen cycle: Home -> LoadGame -> Settings -> Home.
+        app.world_mut()
+            .resource_mut::<NextState<MenuScreen>>()
+            .set_if_different(MenuScreen::LoadGame);
+        app.update();
+        assert_eq!(count_with::<LoadGameMenuRoot>(&mut app), 1);
+        assert_eq!(count_with::<MainMenuRoot>(&mut app), 0);
+
+        app.world_mut()
+            .resource_mut::<NextState<MenuScreen>>()
+            .set_if_different(MenuScreen::Settings);
+        app.update();
+        assert_eq!(count_with::<SettingsMenuRoot>(&mut app), 1);
+        assert_eq!(count_with::<LoadGameMenuRoot>(&mut app), 0);
+
+        app.world_mut()
+            .resource_mut::<NextState<MenuScreen>>()
+            .set_if_different(MenuScreen::Home);
+        app.update();
+        assert_clean_main_menu(
+            &mut app,
+            cam_entity,
+            &baseline_persistent,
+            home_menu_entity_count,
+        );
+        // First MenuScreen transition lazily inserts Bevy's `PreviousState<MenuScreen>`.
+        let mut expected_after_menu_nav = menu_active_resources;
+        expected_after_menu_nav.push(
+            "bevy_state::state::resources::PreviousState<client_bevy::state::MenuScreen>"
+                .to_owned(),
+        );
+        expected_after_menu_nav.sort();
+        assert_eq!(active_resource_names(&mut app), expected_after_menu_nav);
         assert_eq!(
             app.world().entities().count_spawned(),
             post_host_total_entities

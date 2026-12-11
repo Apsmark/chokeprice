@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use sim_core::{BuildingKind, PlayerCommand, TilePos as SimTilePos};
 
 use crate::map::{HoveredTile, update_hovered_tile};
+use crate::save_io::WorldReloaded;
 use crate::sim::PendingCommands;
 use crate::state::{AppState, PlayState};
 
@@ -46,6 +47,10 @@ impl Plugin for InputPlugin {
                     .run_if(in_state(AppState::InGame).and_then(in_state(PlayState::Running))),
             )
             .add_systems(OnEnter(PlayState::Paused), clear_conduit_drag)
+            .add_systems(
+                Update,
+                clear_conduit_drag.run_if(on_message::<WorldReloaded>),
+            )
             .add_systems(OnExit(AppState::InGame), cleanup_input_on_exit);
     }
 }
