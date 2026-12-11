@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux Bevy dependencies
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Install Windows cross-compile tools (clang, lld, cargo-xwin)
+        if: matrix.platform == 'windows-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            zip
+
+      - name: Install cargo-xwin
+        if: matrix.platform == 'windows-x86_64'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin
+
+      - name: Install pinned Rust toolchain & target
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+          if [ "${{ matrix.platform }}" = "windows-x86_64" ]; then
+            rustup component add llvm-tools
+          fi
+
+      - name: Cache xwin MSVC sysroot
+        if: matrix.platform == 'windows-x86_64'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-sysroot-v1
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Build Linux release binaries
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          cargo build --release --timings --target ${{ matrix.target }} -p client_bevy --no-default-features
+          cargo build --release --timings --target ${{ matrix.target }} -p server_headless
+
+      - name: Build Windows release binaries (via cargo-xwin)
+        if: matrix.platform == 'windows-x86_64'
+        env:
+          # Avoids ml64.exe assembly lookup when cross-compiling blake3 from Linux
+          CARGO_FEATURE_PURE: "1"
+        run: |
+          cargo xwin build --release --timings --target ${{ matrix.target }} -p client_bevy --no-default-features
+          cargo xwin build --release --timings --target ${{ matrix.target }} -p server_headless
+
+      - name: Upload Cargo timings on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-${{ matrix.platform }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+
+      - name: Package Linux archive
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          STAGE="chokeprice-${GITHUB_REF_NAME}-${{ matrix.platform }}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${{ matrix.target }}/release/client_bevy" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/server_headless" "dist/${STAGE}/"
+          cp -r assets "dist/${STAGE}/assets"
+          for doc in README.md TRADEMARKS.md LICENSE; do
+            if [ -f "$doc" ]; then cp "$doc" "dist/${STAGE}/"; fi
+          done
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package Windows archive
+        if: matrix.platform == 'windows-x86_64'
+        run: |
+          STAGE="chokeprice-${GITHUB_REF_NAME}-${{ matrix.platform }}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${{ matrix.target }}/release/client_bevy.exe" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/server_headless.exe" "dist/${STAGE}/"
+          cp -r assets "dist/${STAGE}/assets"
+          for doc in README.md TRADEMARKS.md LICENSE; do
+            if [ -f "$doc" ]; then cp "$doc" "dist/${STAGE}/"; fi
+          done
+          (cd dist && zip -r "${STAGE}.zip" "${STAGE}")
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: chokeprice-${{ matrix.platform }}
+          path: dist/chokeprice-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: chokeprice-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum chokeprice-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/chokeprice-*.tar.gz
+            release-assets/chokeprice-*.zip
+            release-assets/SHA256SUMS.txt
