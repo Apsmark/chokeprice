@@ -26,7 +26,7 @@
 | **`EP-FND`** | Foundation & Data Pipeline | Declarative `.ron` planet profiles, ASCII isometric atlas pipeline, mod manifests | `HU-FND-010` – `HU-FND-030` | `Implemented & Verified` |
 | **`EP-SIM`** | Deterministic Simulation Core | Procedural mapgen, atomic commands, networks, 10 Hz economy, rulesets, `.cpsave` | `HU-SIM-010` – `HU-SIM-080` | `Implemented & Verified` |
 | **`EP-VIS`** | Isometric Client & QoL HUD | 3-layer diamond tilemap, smooth camera, hotkeys/drag-paint, HUD, CLI launcher, state machine, RON menus & pause UI | `HU-VIS-010` – `HU-VIS-130` | `Implemented & Verified` |
-| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle | `HU-NET-010` – `HU-NET-070` | `Implemented & Verified` |
+| **`EP-NET`** | Co-op Lockstep Netcode | Lightyear `0.31` channels, authoritative server, late-join snapshots, mod handshake, dynamic lifecycle, multiplayer lobby & `.cpsave` hosting | `HU-NET-010` – `HU-NET-110` | `Implemented & Verified` |
 | **`EP-PER`** | Persistence & Settings | Cross-platform paths, atomic `.cpsave` I/O, `SaveCatalog`, solo autosave, `UserSettings`, Save/Load/Settings UI | `HU-PER-010` – `HU-PER-100` | `Implemented & Verified` |
 | **`EP-DEV`** | Observability & Quality Gates | `dev-brp` visual smoke checks, determinism, crate isolation, safety, licensing | `HU-DEV-010`, `NFR-*-010` | `Implemented & Verified` |
 
@@ -238,17 +238,17 @@
     **Then** `ErrorToast` becomes `Visibility::Visible` with `! <message>` and automatically hides after `2.5` seconds (`TOAST_DURATION_SECS`).
 * **Traceability:** `crates/client_bevy/src/hud.rs` (`HudPlugin`, `TopBarHud`, `ErrorToast`, `StatusBar`, `format_milli`), `crates/client_bevy/src/sim.rs` (`HudToast`), test `formats_milli_units_cleanly`.
 
-#### `HU-VIS-050` — Multi-Mode Client CLI Launcher (`MainMenu`, `--solo`, `--host`, `--join`)
+#### `HU-VIS-050` — Multi-Mode Client CLI Launcher (`MainMenu`, `--solo`, `--host`, `--join`, `--load`)
 * **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
-* **Story:** **As a** player, **I want** `client_bevy` to open in `AppState::MainMenu` when launched without mode flags while supporting `--solo`, `--host`, and `--join` CLI fast-paths directly into a session, **so that** players get a clean menu flow by default without losing headless/co-op CLI launch workflows.
+* **Story:** **As a** player, **I want** `client_bevy` to open in `AppState::MainMenu` when launched without mode flags while supporting `--solo`, `--host`, `--join`, and `--load <save.cpsave>` CLI fast-paths directly into a session, **so that** players get a clean menu flow by default without losing headless/co-op/saved-world CLI launch workflows.
 * **Acceptance Criteria (Gherkin):**
   * **Given** CLI arguments passed to `parse_args_from`,  
     **When** no mode flag is given,  
-    **Then** `ClientCli` configures `LaunchMode::MainMenu` (`AppState::MainMenu`), whereas `--solo`, `--host [--port 5000] [--bind 0.0.0.0] [--name P1]`, or `--join <ip:port> [--name Peer] [--client-id <u64>]` configure `LaunchMode::Solo`/`Host`/`Join` and jump straight to `AppState::InGame` or `AppState::Connecting` with descriptive window titles (`[SOLO]`, `[HOST :port]`, or `[JOIN addr]`).
-  * **Given** conflicting mode flags (e.g. `--host` combined with `--join` or `--solo`),  
+    **Then** `ClientCli` configures `LaunchMode::MainMenu` (`AppState::MainMenu`), whereas `--solo`, `--host [--port 5000] [--bind 0.0.0.0] [--name P1]`, `--join <ip:port> [--name Peer] [--client-id <u64>]`, or `--load <save.cpsave>` (compatible with `--solo`/`--host`) configure `LaunchMode::Solo`/`Host`/`Join` and jump straight to `AppState::InGame` or `AppState::Connecting` with descriptive window titles (`[SOLO]`, `[HOST :port]`, or `[JOIN addr]`).
+  * **Given** conflicting mode flags (e.g. `--host` combined with `--join` or `--solo`, or `--load` combined with `--join` or `--planet`),  
     **When** `parse_args_from` runs,  
     **Then** it rejects the invocation with a clear error message.
-* **Traceability:** `crates/client_bevy/src/cli.rs` (`ClientCli`, `LaunchMode`, `parse_args_from`), `crates/client_bevy/src/main.rs`, tests `parses_solo_host_and_join_modes`, `rejects_conflicting_mode_flags`.
+* **Traceability:** `crates/client_bevy/src/cli.rs` (`ClientCli`, `LaunchMode`, `parse_args_from`), `crates/client_bevy/src/main.rs`, tests `cli::tests::{parses_solo_host_and_join_modes, parses_load_with_solo_and_host_and_rejects_conflicts, rejects_conflicting_mode_flags}`.
 
 #### `HU-VIS-060` — Hierarchical Client State Machine (`AppState`, `MenuScreen`, `PlayState`, `ActiveSessionConfig`)
 * **Epic:** `EP-VIS` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
@@ -343,8 +343,8 @@
     **Then** `PlayState` toggles between `Running` and `Paused` via `NextState::set_if_different`, spawning `PauseMenuRoot` (`GlobalZIndex(20)`) on `OnEnter(PlayState::Paused)` and despawning cleanly on `OnExit(PlayState::Paused)`.
   * **Given** **Return to Menu** or **Exit to Desktop** selected on the Pause (or Home) menu,  
     **When** `dispatch_menu_actions` handles the action,  
-    **Then** `ReturnToMainMenu` transitions cleanly to `AppState::MainMenu` (triggering full tilemap/HUD/network teardown), and `ExitToDesktop` invokes `shutdown_active_network_session` before emitting `AppExit::Success`.
-* **Traceability:** `crates/client_bevy/src/ui/pause_menu.rs` (`PauseMenuRoot`, `PauseSubPanel`, `handle_pause_escape`, `spawn_pause_menu`), `crates/client_bevy/src/net.rs` (`shutdown_active_network_session`), tests `ui::pause_menu::tests::{escape_priority_defocuses_field_before_toggling_play_state_paused_and_resumed, pause_return_to_menu_and_exit_to_desktop_clean_up_session_and_emit_app_exit}`.
+    **Then** `ReturnToMainMenu` transitions cleanly to `AppState::MainMenu` (triggering full tilemap/HUD/network teardown so any active Host UDP port is immediately rebindable even with connected peers), and `ExitToDesktop` invokes `shutdown_active_network_session` before emitting `AppExit::Success`.
+* **Traceability:** `crates/client_bevy/src/ui/pause_menu.rs` (`PauseMenuRoot`, `PauseSubPanel`, `handle_pause_escape`, `spawn_pause_menu`), `crates/client_bevy/src/net.rs` (`shutdown_active_network_session`), tests `ui::pause_menu::tests::{escape_priority_defocuses_field_before_toggling_play_state_paused_and_resumed, pause_return_to_menu_and_exit_to_desktop_clean_up_session_and_emit_app_exit}`, `main::tests::pause_return_to_menu_releases_host_port_with_connected_peer_and_rehosts_same_port`.
 
 ---
 
@@ -435,7 +435,52 @@
   * **Given** an active `Host` or `Join` session exiting `AppState::InGame`,  
     **When** `teardown_network_session` runs,  
     **Then** `Disconnect`/`Stop`/`Unlink` trigger, all `Client`/`ClientOf`/`Server` entities despawn, `AuthoritativeSimWorld` is removed, `ConnectedPeerRegistry`/`NetworkingMetadata`/`NetSessionState` reset, and the Host UDP port is immediately rebindable.
-* **Traceability:** `crates/client_bevy/src/main.rs` (`configure_client_gameplay_app`), `crates/client_bevy/src/net.rs` (`ClientNetPlugin`, `start_joining_session`, `prepare_ingame_session`, `teardown_network_session`), `crates/server_headless/src/lib.rs` (`teardown_authoritative_server`), `crates/net_protocol/src/debug_jsonl.rs` (`JsonlDesyncLogger::set_role`), tests `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`, `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit`.
+* **Traceability:** `crates/client_bevy/src/main.rs` (`configure_client_gameplay_app`), `crates/client_bevy/src/net.rs` (`ClientNetPlugin`, `start_joining_session`, `prepare_ingame_session`, `teardown_network_session`), `crates/server_headless/src/lib.rs` (`teardown_authoritative_server`), `crates/net_protocol/src/debug_jsonl.rs` (`JsonlDesyncLogger::set_role`), tests `main::tests::repeated_state_cycling_leaves_zero_leaked_entities_or_duplicate_resources`, `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit`, `main::tests::pause_return_to_menu_releases_host_port_with_connected_peer_and_rehosts_same_port`.
+
+#### `HU-NET-080` — Multiplayer Co-op Lobby (`LobbyDraft`, Host Tab & Settings Persistence)
+* **Epic:** `EP-NET` | **Crate:** `client_bevy`, `assets/` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player hosting a co-op session from the UI, **I want** a Multiplayer lobby Host tab pre-populated from `UserSettings::multiplayer` where I can configure my callsign, UDP port, and either a New Planet (with seed) or an existing `.cpsave` slot, **so that** hosting a new or saved co-op colony is friction-free and resilient to invalid or occupied ports.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `MenuScreen::Multiplayer` entered from the enabled **Multiplayer** button in `assets/ui/menus.ron`,  
+    **When** `spawn_multiplayer_menu` initializes `LobbyDraft`,  
+    **Then** `player_name`, `host_port`, and `join_addr` pre-populate from `UserSettings::multiplayer`, `SaveCatalog` lists available `.cpsave` slots, and switching between `LobbyTab::Host`/`Join` and `HostWorldMode::NewPlanet`/`SavedSlot` preserves entered fields.
+  * **Given** **Start Host** triggered on the Host tab,  
+    **When** player callsign, port (`1..=65535`), world source (validated planet+seed or `load_slot`), and `check_udp_port_bindable` succeed,  
+    **Then** `player_name` and `default_port` persist to `UserSettings` (`settings.ron`), `ActiveSessionConfig` updates to `SessionMode::Host` (propagating `required_mod_set_hash`), and `AppState` enters `InGame`; invalid inputs, corrupt saves, or occupied UDP ports keep the client in `MenuScreen::Multiplayer` with an exact `LobbyErrorBannerText`.
+* **Traceability:** `assets/ui/menus.ron`, `crates/client_bevy/src/ui/mod.rs` (`LobbyTab`, `HostWorldMode`, `LobbyMenuAction`), `crates/client_bevy/src/ui/main_menu.rs` (`LobbyDraft`, `MultiplayerMenuRoot`, `spawn_multiplayer_menu`), `crates/server_headless/src/lib.rs` (`check_udp_port_bindable`), tests `ui::main_menu::tests::{lobby_prefills_from_settings_and_persists_on_host_launch, lobby_host_rejects_invalid_port_occupied_port_and_corrupt_save, lobby_host_launches_saved_cpsave_world_into_authoritative_server}`.
+
+#### `HU-NET-090` — Multiplayer Co-op Lobby (`Join` Tab Address Validation & Persistence)
+* **Epic:** `EP-NET` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** player joining a co-op host from the UI, **I want** a Join tab where I can enter `<ip:port>` and my callsign with pre-filled `last_join_addr`, **so that** connecting validates addresses cleanly and remembers my last server.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `LobbyTab::Join` active on `MenuScreen::Multiplayer`,  
+    **When** **Connect** (`LobbyMenuAction::StartJoin`) is clicked,  
+    **Then** non-empty callsign and `resolve_join_server_addr` (rejecting malformed or `:0` addresses) are validated, `player_name` and `last_join_addr` persist to `UserSettings` (`settings.ron`), `ActiveSessionConfig` updates to `SessionMode::Join`, and `AppState` transitions to `Connecting`; invalid addresses remain in `MenuScreen::Multiplayer` with an error banner.
+* **Traceability:** `crates/client_bevy/src/ui/main_menu.rs` (`handle_start_join`), `crates/client_bevy/src/cli.rs` (`resolve_join_server_addr`, `generate_client_id`), test `ui::main_menu::tests::lobby_join_validates_addr_persists_settings_and_enters_connecting`.
+
+#### `HU-NET-100` — `AppState::Connecting` Handshake Screen, 5-Second Watchdog & Error Banner Return
+* **Epic:** `EP-NET` | **Crate:** `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** joining co-op player, **I want** a dedicated `Connecting` screen showing target address, live handshake stage, a **Cancel** button, and a 5-second timeout guard that returns cleanly to the Multiplayer lobby on any failure, **so that** unreachable hosts or mod mismatches never hang the client or leak sockets.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `AppState::Connecting` active,  
+    **When** `WorldSnapshot` is received and verified (`NetSessionState::has_snapshot == true`),  
+    **Then** `AppState` transitions cleanly to `AppState::InGame` with `ConnectingScreenRoot` despawned.
+  * **Given** the player clicks **Cancel** / presses `Esc`, `ConnectingWatchdog` reaches `5.0` seconds, or `Disconnected` / `JoinRejected` / snapshot error occurs,  
+    **When** `abort_connecting_to_multiplayer` executes,  
+    **Then** `teardown_network_session` destroys all `Client` entities, `AppState` returns atomically to `MainMenu` (`MenuScreen::Multiplayer`, `LobbyTab::Join`), and `LobbyErrorBannerText` + `MenuToastBanner` display the exact reason.
+* **Traceability:** `crates/client_bevy/src/ui/connecting.rs` (`ConnectingScreenRoot`, `ConnectingStatusText`), `crates/client_bevy/src/net.rs` (`ConnectingWatchdog`, `ConnectionFailureNotice`, `abort_connecting_to_multiplayer`), tests `ui::connecting::tests::{connecting_screen_renders_status_and_cancel_returns_to_multiplayer_with_banner, connecting_watchdog_times_out_after_5s_tears_down_client_and_shows_reason, connecting_join_rejected_routes_to_multiplayer_with_exact_banner}`.
+
+#### `HU-NET-110` — Saved-World Hosting & CLI `--load <save_path>` Boot (`server_headless` & `client_bevy`)
+* **Epic:** `EP-NET` | **Crate:** `server_headless`, `client_bevy` | **Priority:** `Must Have` | **Status:** `Implemented & Verified`
+* **Story:** **As a** host or server operator, **I want** to boot `server_headless --load <save.cpsave>` or `client_bevy [--solo | --host] --load <save.cpsave>` directly from a `.cpsave` file and synchronize joining peers to its exact `state_hash()`, **so that** multi-session co-op campaigns can resume on dedicated or in-process hosts without command divergence.
+* **Acceptance Criteria (Gherkin):**
+  * **Given** `--load <save_path>` passed to `server_headless` or `client_bevy` (`--solo` or `--host`),  
+    **When** `load_authoritative_save_from_path` or `load_save_from_path` decodes and verifies the `.cpsave`,  
+    **Then** `AuthoritativeSimWorld` and `ServerModPolicy` initialize from the saved `SimWorld` and `SaveHeader::active_mods` (while `--load` combined with `--planet` or `--join` exits with an error).
+  * **Given** a remote UDP peer (and optional in-process `HostClient`) joining a `.cpsave`-initialized server,  
+    **When** commands are applied post-load across a `ChecksumReport` boundary,  
+    **Then** all peers reach `SYNC OK` with bit-identical `SimWorld::state_hash()`.
+* **Traceability:** `crates/server_headless/src/lib.rs` (`load_authoritative_save_from_path`, `ServerSaveLoadError`), `crates/server_headless/src/main.rs` (`parse_cli_from`), `crates/client_bevy/src/save_io.rs` (`load_save_from_path`), `crates/client_bevy/src/cli.rs`, `crates/client_bevy/src/main.rs`, tests `server_headless::tests::parses_load_flag_and_rejects_planet_conflict`, `coop_lockstep::{headless_server_loaded_from_cpsave_syncs_joining_peers_to_identical_state_hash, host_client_loaded_from_cpsave_syncs_remote_udp_peer_to_identical_state_hash}`.
 
 ---
 
@@ -609,7 +654,11 @@
 | **`HU-NET-040`** | 15 Hz Peer `@` Cursors & `[Name]` Tags | `net_protocol`, `server_headless`, `client_bevy/src/map.rs` | `coop_lockstep::two_udp_clients_and_late_joiner_maintain_lockstep_and_handle_conflicts` |
 | **`HU-NET-050`** | 50-Tick Checksums & JSONL Logging | `net_protocol/src/debug_jsonl.rs`, `server_headless`, `net.rs` | `debug_jsonl::tests::jsonl_logger_writes_valid_single_line_records`, `coop_lockstep` |
 | **`HU-NET-060`** | `ClientHello` Mod Hash & `JoinRejected` | `net_protocol/src/messages.rs`, `server_headless`, `client_bevy/src/net.rs` | `coop_lockstep::mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot` |
-| **`HU-NET-070`** | Dynamic Session Spawn & Teardown | `client_bevy/src/{main,net}.rs`, `server_headless/src/lib.rs` | `main::tests::connecting_join_transitions_to_ingame_and_cleans_up_on_exit` |
+| **`HU-NET-070`** | Dynamic Session Spawn & Teardown | `client_bevy/src/{main,net}.rs`, `server_headless/src/lib.rs` | `main::tests::{connecting_join_transitions_to_ingame_and_cleans_up_on_exit, pause_return_to_menu_releases_host_port_with_connected_peer_and_rehosts_same_port}` |
+| **`HU-NET-080`** | Multiplayer Lobby Host Tab & Persist | `assets/ui/menus.ron`, `client_bevy/src/ui/{mod,main_menu}.rs` | `ui::main_menu::tests::{lobby_prefills_*, lobby_host_*}` |
+| **`HU-NET-090`** | Multiplayer Lobby Join Tab & Addr Check | `client_bevy/src/{cli.rs,ui/main_menu.rs}` | `ui::main_menu::tests::lobby_join_validates_addr_persists_settings_and_enters_connecting` |
+| **`HU-NET-100`** | `Connecting` Screen, 5s Watchdog & Cancel | `client_bevy/src/{net.rs,ui/connecting.rs}` | `ui::connecting::tests::connecting_*` |
+| **`HU-NET-110`** | Saved-World Hosting & CLI `--load` | `server_headless/src/{lib,main}.rs`, `client_bevy/src/{cli,main,save_io}.rs` | `coop_lockstep::*_loaded_from_cpsave_*`, `cli::tests::parses_load_*`, `server_headless::tests::parses_load_*` |
 | **`HU-PER-010`** | Cross-Platform User Data Dirs | `client_bevy/src/paths.rs` (`UserDirs`, `resolve_user_dirs`) | `paths::tests::*` |
 | **`HU-PER-020`** | Header-Only `SaveCatalog` Scan | `client_bevy/src/save_io.rs` (`scan_saves_dir`, `read_header_prefix`) | `save_io::tests::{catalog_sorts_*, header_scan_*}` |
 | **`HU-PER-030`** | Atomic Slot Write, Sanitize & Delete | `client_bevy/src/save_io.rs` (`SlotName`, `write_file_atomic`, `delete_slot`) | `save_io::tests::{slot_name_*, atomic_write_*, failed_atomic_*, delete_slot_*}` |

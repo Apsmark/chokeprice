@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Data-driven UI theme, menu layouts, action messages, and menu plugin registration.
 
+pub mod connecting;
 pub mod main_menu;
 pub mod pause_menu;
 pub mod save_browser;
@@ -17,6 +18,7 @@ use bevy::prelude::*;
 use bevy::text::{FontSize, FontSource};
 use serde::{Deserialize, Serialize};
 
+use crate::net::{ConnectingWatchdog, ConnectionFailureNotice};
 use crate::save_io::{SaveCatalog, WorldReloaded};
 use crate::settings::UserSettings;
 use crate::sim::{HudToast, ToastKind};
@@ -94,6 +96,35 @@ pub enum SettingsMenuAction {
     Back,
 }
 
+/// Active tab inside [`MenuScreen::Multiplayer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum LobbyTab {
+    #[default]
+    Host,
+    Join,
+}
+
+/// World source selector inside the Multiplayer Host tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum HostWorldMode {
+    #[default]
+    NewPlanet,
+    SavedSlot,
+}
+
+/// Actions targeting the Multiplayer Lobby (`Host` / `Join`) and `AppState::Connecting` screen.
+#[derive(Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum LobbyMenuAction {
+    SelectTab(LobbyTab),
+    SelectHostWorldMode(HostWorldMode),
+    SelectHostPlanet(usize),
+    RandomizeHostSeed,
+    SelectHostSave(usize),
+    StartHost,
+    StartJoin,
+    CancelConnecting,
+}
+
 /// Buffered UI action message emitted by menu buttons and widget observers.
 #[derive(Message, Clone, Debug, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum MenuAction {
@@ -111,6 +142,7 @@ pub enum MenuAction {
     ExitToDesktop,
     Saves(SaveMenuAction),
     Settings(SettingsMenuAction),
+    Lobby(LobbyMenuAction),
 }
 
 /// Marker for menu toast banners rendered inside Main Menu screens.
@@ -517,8 +549,8 @@ impl Default for MenuLayout {
                     id: "multiplayer".to_owned(),
                     label: "Multiplayer".to_owned(),
                     action: MenuAction::OpenScreen(MenuScreen::Multiplayer),
-                    enabled: false,
-                    badge: Some("PHASE 5".to_owned()),
+                    enabled: true,
+                    badge: None,
                     requires_saves: false,
                     when_unavailable: UnavailableBehavior::Disable,
                 },
@@ -704,6 +736,16 @@ impl Plugin for MenuUiPlugin {
         if app.world().get_resource::<UserSettings>().is_none() {
             app.init_resource::<UserSettings>();
         }
+        if app
+            .world()
+            .get_resource::<ConnectionFailureNotice>()
+            .is_none()
+        {
+            app.init_resource::<ConnectionFailureNotice>();
+        }
+        if app.world().get_resource::<ConnectingWatchdog>().is_none() {
+            app.init_resource::<ConnectingWatchdog>();
+        }
 
         if !app.world().contains_resource::<Messages<WorldReloaded>>() {
             app.add_message::<WorldReloaded>();
@@ -746,6 +788,7 @@ impl Plugin for MenuUiPlugin {
 
         widgets::register_widget_plugin(app);
         main_menu::register_main_menu_plugin(app);
+        connecting::register_connecting_plugin(app);
         pause_menu::register_pause_menu_plugin(app);
         save_browser::register_save_browser_plugin(app);
         settings_menu::register_settings_menu_plugin(app);

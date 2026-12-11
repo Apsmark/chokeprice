@@ -14,17 +14,22 @@ use lightyear::prelude::server::ServerPlugins;
 use net_protocol::{
     DEFAULT_PORT, DesyncLogRole, JsonlDesyncLogger, ProtocolPlugin, lightyear_tick_duration,
 };
-use server_headless::{AuthoritativeServerPlugin, AuthoritativeSimWorld, spawn_netcode_udp_server};
+use server_headless::{
+    AuthoritativeServerPlugin, AuthoritativeSimWorld, ServerModPolicy, check_udp_port_bindable,
+    load_authoritative_save_from_path, spawn_netcode_udp_server,
+};
 use sim_core::{PlanetProfile, SimWorld};
 
 const DEFAULT_PLANET_PATH: &str = "assets/planets/mars_prototype.ron";
 const HEADLESS_LOOP_INTERVAL: Duration = Duration::from_millis(10);
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ServerCli {
     bind_ip: IpAddr,
     port: u16,
     planet_path: PathBuf,
+    planet_explicit: bool,
+    load_path: Option<PathBuf>,
     debug_jsonl: Option<PathBuf>,
 }
 
@@ -34,19 +39,30 @@ impl Default for ServerCli {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_PORT,
             planet_path: PathBuf::from(DEFAULT_PLANET_PATH),
+            planet_explicit: false,
+            load_path: None,
             debug_jsonl: None,
         }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ParseOutcome {
     Run(ServerCli),
     Help,
 }
 
 fn parse_cli() -> Result<ParseOutcome, String> {
+    parse_cli_from(env::args().skip(1))
+}
+
+fn parse_cli_from<I, S>(iter: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut cli = ServerCli::default();
-    let mut args = env::args().skip(1);
+    let mut args = iter.into_iter().map(Into::into);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -72,6 +88,13 @@ fn parse_cli() -> Result<ParseOutcome, String> {
                     .next()
                     .ok_or_else(|| "--planet requires a path to a .ron profile".to_owned())?;
                 cli.planet_path = PathBuf::from(raw);
+                cli.planet_explicit = true;
+            }
+            "--load" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--load requires a path to a .cpsave file".to_owned())?;
+                cli.load_path = Some(PathBuf::from(raw));
             }
             "--debug-jsonl" => {
                 let raw = args
@@ -83,6 +106,10 @@ fn parse_cli() -> Result<ParseOutcome, String> {
                 return Err(format!("unknown argument '{other}' (try --help)"));
             }
         }
+    }
+
+    if cli.load_path.is_some() && cli.planet_explicit {
+        return Err("cannot combine --load with --planet".to_owned());
     }
 
     Ok(ParseOutcome::Run(cli))
@@ -118,7 +145,7 @@ fn main() -> ExitCode {
     let cli = match parse_cli() {
         Ok(ParseOutcome::Help) => {
             println!(
-                "Usage: server_headless [--port 5000] [--bind 0.0.0.0] [--planet assets/planets/mars_prototype.ron] [--debug-jsonl logs/server.jsonl]"
+                "Usage: server_headless [--port 5000] [--bind 0.0.0.0] [--planet assets/planets/mars_prototype.ron | --load <save.cpsave>] [--debug-jsonl logs/server.jsonl]"
             );
             return ExitCode::SUCCESS;
         }
@@ -129,16 +156,45 @@ fn main() -> ExitCode {
         }
     };
 
-    let planet_path = resolve_planet_path(&cli.planet_path);
-    let profile = match PlanetProfile::load_from_path(&planet_path) {
-        Ok(profile) => profile,
-        Err(err) => {
-            eprintln!(
-                "Failed to load planet profile at {}: {err}",
-                planet_path.display()
-            );
-            return ExitCode::FAILURE;
+    let (auth_world, mod_policy, startup_label) = if let Some(load_path) = &cli.load_path {
+        match load_authoritative_save_from_path(load_path, &[]) {
+            Ok((header, auth_world, policy)) => {
+                let label = format!(
+                    "save='{}' planet='{}' ({}x{}) tick={}",
+                    header.save_name,
+                    header.planet_name,
+                    auth_world.world().profile().width,
+                    auth_world.world().profile().height,
+                    header.tick.0,
+                );
+                (auth_world, policy, label)
+            }
+            Err(err) => {
+                eprintln!("Failed to load save file at {}: {err}", load_path.display());
+                return ExitCode::FAILURE;
+            }
         }
+    } else {
+        let planet_path = resolve_planet_path(&cli.planet_path);
+        let profile = match PlanetProfile::load_from_path(&planet_path) {
+            Ok(profile) => profile,
+            Err(err) => {
+                eprintln!(
+                    "Failed to load planet profile at {}: {err}",
+                    planet_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let label = format!(
+            "planet='{}' ({}x{})",
+            profile.name, profile.width, profile.height
+        );
+        (
+            AuthoritativeSimWorld::new(SimWorld::new(profile)),
+            ServerModPolicy::default(),
+            label,
+        )
     };
 
     let logger = match JsonlDesyncLogger::from_path_or_env(
@@ -154,9 +210,10 @@ fn main() -> ExitCode {
     };
 
     let bind_addr = SocketAddr::new(cli.bind_ip, cli.port);
-    let planet_name = profile.name.clone();
-    let dims = (profile.width, profile.height);
-    let world = SimWorld::new(profile);
+    if let Err(err) = check_udp_port_bindable(bind_addr) {
+        eprintln!("Failed to bind UDP server socket at {bind_addr}: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let mut app = App::new();
     app.add_plugins((
@@ -168,16 +225,37 @@ fn main() -> ExitCode {
         ProtocolPlugin,
         AuthoritativeServerPlugin,
     ))
-    .insert_resource(AuthoritativeSimWorld::new(world))
+    .insert_resource(auth_world)
+    .insert_resource(mod_policy)
     .insert_resource(logger)
     .add_systems(Startup, move |mut commands: Commands| {
         info!(
-            "Chokeprice headless server listening on {} | planet='{}' ({}x{})",
-            bind_addr, planet_name, dims.0, dims.1
+            "Chokeprice headless server listening on {} | {}",
+            bind_addr, startup_label
         );
         spawn_netcode_udp_server(&mut commands, bind_addr);
     });
 
     app.run();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_load_flag_and_rejects_planet_conflict() {
+        let parsed = match parse_cli_from(["--port", "5100", "--load", "saves/colony.cpsave"])
+            .expect("valid --load args")
+        {
+            ParseOutcome::Run(cli) => cli,
+            ParseOutcome::Help => panic!("unexpected help"),
+        };
+        assert_eq!(parsed.port, 5100);
+        assert_eq!(parsed.load_path, Some(PathBuf::from("saves/colony.cpsave")));
+
+        assert!(parse_cli_from(["--load"]).is_err());
+        assert!(parse_cli_from(["--load", "a.cpsave", "--planet", "mars.ron"]).is_err());
+    }
 }

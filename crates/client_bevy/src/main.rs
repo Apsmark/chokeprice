@@ -137,21 +137,40 @@ fn main() -> ExitCode {
     };
 
     let assets_dir = resolve_assets_dir();
-    let profile_path = cli
+    let default_profile_path = cli
         .planet_path
         .clone()
         .unwrap_or_else(|| assets_dir.join(PLANET_PROFILE_ASSET_PATH));
 
-    let profile = match PlanetProfile::load_from_path(&profile_path) {
+    let default_profile = match PlanetProfile::load_from_path(&default_profile_path) {
         Ok(profile) => profile,
         Err(err) => {
             eprintln!(
                 "Failed to load planet profile at {}: {err}",
-                profile_path.display()
+                default_profile_path.display()
             );
             return ExitCode::FAILURE;
         }
     };
+
+    let loaded_save = if let Some(load_path) = &cli.load_path {
+        match crate::save_io::load_save_from_path(load_path, &[]) {
+            Ok((header, world)) => Some((header, world)),
+            Err(err) => {
+                eprintln!("Failed to load save file at {}: {err}", load_path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if let LaunchMode::Host { bind_addr, .. } = &cli.mode
+        && let Err(err) = server_headless::check_udp_port_bindable(*bind_addr)
+    {
+        eprintln!("Failed to bind UDP host socket at {bind_addr}: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let initial_peer_label = match &cli.mode {
         LaunchMode::MainMenu | LaunchMode::Solo => "solo",
@@ -174,16 +193,34 @@ fn main() -> ExitCode {
         LaunchMode::Solo | LaunchMode::Host { .. } => AppState::InGame,
         LaunchMode::Join { .. } => AppState::Connecting,
     };
-    let session_config = match &cli.mode {
-        LaunchMode::MainMenu | LaunchMode::Solo => ActiveSessionConfig::solo_profile(profile),
-        LaunchMode::Host { bind_addr, name } => {
-            ActiveSessionConfig::host_profile(profile, *bind_addr, name.clone())
+    let session_config = match (&cli.mode, loaded_save) {
+        (LaunchMode::MainMenu | LaunchMode::Solo, Some((_header, world))) => {
+            ActiveSessionConfig::solo_world(default_profile, world)
         }
-        LaunchMode::Join {
-            server_addr,
-            name,
-            client_id,
-        } => ActiveSessionConfig::join(profile, *server_addr, name.clone(), *client_id),
+        (LaunchMode::MainMenu | LaunchMode::Solo, None) => {
+            ActiveSessionConfig::solo_profile(default_profile)
+        }
+        (LaunchMode::Host { bind_addr, name }, Some((header, world))) => {
+            let mod_hash = sim_core::compute_mod_set_hash(&header.active_mods);
+            ActiveSessionConfig::host_world(
+                default_profile,
+                world,
+                *bind_addr,
+                name.clone(),
+                mod_hash,
+            )
+        }
+        (LaunchMode::Host { bind_addr, name }, None) => {
+            ActiveSessionConfig::host_profile(default_profile, *bind_addr, name.clone())
+        }
+        (
+            LaunchMode::Join {
+                server_addr,
+                name,
+                client_id,
+            },
+            _,
+        ) => ActiveSessionConfig::join(default_profile, *server_addr, name.clone(), *client_id),
     };
     let window_title = cli.window_title();
     let assets_file_path = assets_dir.to_string_lossy().into_owned();
@@ -256,8 +293,9 @@ mod tests {
     use crate::net::{NetSessionState, SessionMode};
     use crate::sim::{HudToast, PendingCommands};
     use crate::state::{MenuScreen, PlayState};
+    use crate::ui::connecting::ConnectingScreenRoot;
     use crate::ui::main_menu::{
-        AboutMenuRoot, MainMenuRoot, NewGameMenuRoot, PlaceholderScreenRoot,
+        AboutMenuRoot, MainMenuRoot, MultiplayerMenuRoot, NewGameMenuRoot, PlaceholderScreenRoot,
     };
     use crate::ui::pause_menu::PauseMenuRoot;
     use crate::ui::save_browser::{LoadGameMenuRoot, PauseLoadPanelRoot, PauseSavePanelRoot};
@@ -394,6 +432,8 @@ mod tests {
         assert_eq!(count_with::<LoadGameMenuRoot>(app), 0);
         assert_eq!(count_with::<SettingsMenuRoot>(app), 0);
         assert_eq!(count_with::<AboutMenuRoot>(app), 0);
+        assert_eq!(count_with::<MultiplayerMenuRoot>(app), 0);
+        assert_eq!(count_with::<ConnectingScreenRoot>(app), 0);
         assert_eq!(count_with::<PlaceholderScreenRoot>(app), 0);
         assert_eq!(count_with::<PauseMenuRoot>(app), 0);
         assert_eq!(count_with::<PauseSavePanelRoot>(app), 0);
@@ -875,5 +915,108 @@ mod tests {
             .set_if_different(AppState::MainMenu);
         join_app.update();
         assert_clean_main_menu(&mut join_app, join_cam, &join_baseline, join_home_count);
+    }
+
+    #[test]
+    fn pause_return_to_menu_releases_host_port_with_connected_peer_and_rehosts_same_port() {
+        let profile = test_profile();
+
+        // Pick a free ephemeral UDP port and release it before hosting.
+        let probe = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("probe ephemeral port");
+        let fixed_host_addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let mut host_app = build_headless_client_app(profile.clone());
+        host_app.update();
+        let host_cam = host_app
+            .world_mut()
+            .query_filtered::<Entity, With<MainCamera>>()
+            .single(host_app.world())
+            .expect("host MainCamera");
+        let host_baseline = persistent_baseline_entities(&mut host_app);
+        let host_home_count = non_resource_entities(&mut host_app)
+            .into_iter()
+            .filter(|e| !host_baseline.contains(e))
+            .count();
+
+        *host_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::host_profile(profile.clone(), fixed_host_addr, "HostP1");
+        host_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        for _ in 0..20 {
+            host_app.update();
+            if host_app.world().resource::<NetSessionState>().has_snapshot {
+                break;
+            }
+        }
+        assert!(host_app.world().resource::<NetSessionState>().has_snapshot);
+
+        // Connect a remote UDP peer to the active host.
+        let mut join_app = build_headless_client_app(profile.clone());
+        join_app.update();
+        *join_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::join(profile.clone(), fixed_host_addr, "JoinP2", 808);
+        join_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::Connecting);
+        for _ in 0..40 {
+            host_app.update();
+            join_app.update();
+            if join_app.world().resource::<State<AppState>>().get() == &AppState::InGame
+                && host_app.world().resource::<ConnectedPeerRegistry>().len() == 2
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            join_app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        assert_eq!(
+            host_app.world().resource::<ConnectedPeerRegistry>().len(),
+            2
+        );
+
+        // Open Pause Menu on Host and trigger ReturnToMainMenu.
+        host_app
+            .world_mut()
+            .resource_mut::<NextState<PlayState>>()
+            .set_if_different(PlayState::Paused);
+        host_app.update();
+        assert_eq!(count_with::<PauseMenuRoot>(&mut host_app), 1);
+
+        host_app
+            .world_mut()
+            .write_message(crate::ui::MenuAction::ReturnToMainMenu);
+        host_app.update();
+        host_app.update();
+        assert_clean_main_menu(&mut host_app, host_cam, &host_baseline, host_home_count);
+
+        // Immediately verify UDP port was released and re-hosting on exact same port succeeds.
+        let rebound = std::net::UdpSocket::bind(fixed_host_addr);
+        assert!(
+            rebound.is_ok(),
+            "host port {fixed_host_addr} must be freed immediately after Pause Return to Menu"
+        );
+        drop(rebound);
+
+        *host_app.world_mut().resource_mut::<ActiveSessionConfig>() =
+            ActiveSessionConfig::host_profile(profile, fixed_host_addr, "HostP1");
+        host_app
+            .world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set_if_different(AppState::InGame);
+        for _ in 0..20 {
+            host_app.update();
+            if host_app.world().resource::<NetSessionState>().has_snapshot {
+                break;
+            }
+        }
+        assert!(host_app.world().resource::<NetSessionState>().has_snapshot);
+        assert_eq!(count_with::<Server>(&mut host_app), 1);
     }
 }

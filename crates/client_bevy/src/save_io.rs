@@ -546,24 +546,22 @@ pub fn save_world_to_slot(
     })
 }
 
-/// Read, `blake3`-verify, and decode `<saves_dir>/<slot>.cpsave`, enforcing active mod parity.
+/// Read, `blake3`-verify, and decode an arbitrary `.cpsave` file path, enforcing active mod parity.
 ///
 /// # Errors
 ///
 /// Returns [`SaveIoError`] if the file is missing, unreadable, corrupt, or mod-mismatched.
-pub fn load_slot(
-    saves_dir: &Path,
-    slot: &SlotName,
+pub fn load_save_from_path(
+    path: &Path,
     local_mods: &[ModStamp],
 ) -> Result<(SaveHeader, SimWorld), SaveIoError> {
-    let path = slot_path(saves_dir, slot)?;
-    let bytes = fs::read(&path).map_err(|source| {
+    let bytes = fs::read(path).map_err(|source| {
         if source.kind() == ErrorKind::NotFound {
-            SaveIoError::NotFound(path.clone())
+            SaveIoError::NotFound(path.to_path_buf())
         } else {
             SaveIoError::Io {
                 op: "read save file",
-                path: path.clone(),
+                path: path.to_path_buf(),
                 source,
             }
         }
@@ -580,6 +578,20 @@ pub fn load_slot(
     }
 
     Ok((header, world))
+}
+
+/// Read, `blake3`-verify, and decode `<saves_dir>/<slot>.cpsave`, enforcing active mod parity.
+///
+/// # Errors
+///
+/// Returns [`SaveIoError`] if the file is missing, unreadable, corrupt, or mod-mismatched.
+pub fn load_slot(
+    saves_dir: &Path,
+    slot: &SlotName,
+    local_mods: &[ModStamp],
+) -> Result<(SaveHeader, SimWorld), SaveIoError> {
+    let path = slot_path(saves_dir, slot)?;
+    load_save_from_path(&path, local_mods)
 }
 
 /// Delete `<saves_dir>/<slot>.cpsave`.

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use bevy::prelude::*;
 use bevy::state::app::AppExtStates;
 use serde::{Deserialize, Serialize};
-use sim_core::{PlanetProfile, SimWorld};
+use sim_core::{PlanetProfile, SimWorld, vanilla_mod_set_hash};
 
 use crate::net::SessionMode;
 
@@ -76,6 +76,7 @@ pub struct ActiveSessionConfig {
     pub mode: SessionMode,
     pub default_profile: PlanetProfile,
     pub world_source: SessionWorldSource,
+    pub required_mod_set_hash: [u8; 32],
 }
 
 impl ActiveSessionConfig {
@@ -85,6 +86,17 @@ impl ActiveSessionConfig {
             mode: SessionMode::Solo,
             default_profile: profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(profile),
+            required_mod_set_hash: vanilla_mod_set_hash(),
+        }
+    }
+
+    /// Build a Solo session configuration backed by a preloaded [`SimWorld`] snapshot.
+    pub fn solo_world(default_profile: PlanetProfile, world: SimWorld) -> Self {
+        Self {
+            mode: SessionMode::Solo,
+            default_profile,
+            world_source: SessionWorldSource::PreloadedWorld(Box::new(world)),
+            required_mod_set_hash: vanilla_mod_set_hash(),
         }
     }
 
@@ -101,6 +113,26 @@ impl ActiveSessionConfig {
             },
             default_profile: profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(profile),
+            required_mod_set_hash: vanilla_mod_set_hash(),
+        }
+    }
+
+    /// Build a Host-client co-op session configuration backed by a preloaded [`SimWorld`] snapshot.
+    pub fn host_world(
+        default_profile: PlanetProfile,
+        world: SimWorld,
+        bind_addr: SocketAddr,
+        name: impl Into<String>,
+        required_mod_set_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            mode: SessionMode::Host {
+                bind_addr,
+                name: name.into(),
+            },
+            default_profile,
+            world_source: SessionWorldSource::PreloadedWorld(Box::new(world)),
+            required_mod_set_hash,
         }
     }
 
@@ -119,6 +151,7 @@ impl ActiveSessionConfig {
             },
             default_profile: default_profile.clone(),
             world_source: SessionWorldSource::PlanetProfile(default_profile),
+            required_mod_set_hash: vanilla_mod_set_hash(),
         }
     }
 }

@@ -27,14 +27,14 @@ use net_protocol::{
 };
 use server_headless::{
     AuthoritativeServerPlugin, AuthoritativeSimWorld, ConnectedPeerRegistry,
-    spawn_netcode_udp_server,
+    load_authoritative_save_from_path, spawn_netcode_udp_server,
 };
 use sim_core::economy::{
     COST_CONDUIT_MILLI, COST_EXPORT_HUB_MILLI, COST_EXTRACTOR_MILLI, COST_PROCESSOR_MILLI,
 };
 use sim_core::{
     BuildingKind, CommandError, PlanetProfile, PlayerCommand, PlayerId, SimWorld, Terrain, Tick,
-    TilePos, vanilla_mod_set_hash,
+    TilePos, encode_save, vanilla_mod_set_hash,
 };
 
 fn mars_profile_path() -> PathBuf {
@@ -977,4 +977,230 @@ fn mismatched_mod_set_hash_client_receives_join_rejected_without_snapshot() {
         .world_mut()
         .query_filtered::<Entity, (With<ClientOf>, With<Connected>)>();
     assert_eq!(active_clients.iter(server.world()).count(), 1);
+}
+
+fn build_saved_coop_cpsave(label: &str) -> (PathBuf, PathBuf, [u8; 32], TilePos, Tick) {
+    let profile = PlanetProfile::load_from_path(mars_profile_path()).expect("load mars_prototype");
+    let mut world = SimWorld::new(profile);
+    let (site, extra_tile) = find_test_sites(&world);
+
+    for (pos, kind) in [
+        (site[0], BuildingKind::Extractor),
+        (site[1], BuildingKind::Conduit),
+        (site[2], BuildingKind::Processor),
+        (site[3], BuildingKind::ExportHub),
+    ] {
+        let tick = world.tick();
+        world
+            .apply_command(
+                tick,
+                PlayerId(1),
+                PlayerCommand::PlaceBuilding { pos, kind },
+            )
+            .expect("place pre-save factory chain");
+        world.step();
+    }
+    for _ in 0..31 {
+        world.step();
+    }
+
+    let saved_tick = world.tick();
+    let expected_pre_hash = world.state_hash();
+    let bytes =
+        encode_save(&world, "Saved Co-op Colony", 1_700_000_555, &[]).expect("encode coop .cpsave");
+
+    let dir = std::env::temp_dir().join(format!("chokeprice_coop_{label}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let save_path = dir.join("coop_saved.cpsave");
+    std::fs::write(&save_path, bytes).expect("write coop_saved.cpsave");
+
+    (dir, save_path, expected_pre_hash, extra_tile, saved_tick)
+}
+
+#[test]
+fn headless_server_loaded_from_cpsave_syncs_joining_peers_to_identical_state_hash() {
+    let (temp_dir, save_path, expected_pre_hash, extra_tile, saved_tick) =
+        build_saved_coop_cpsave("headless_save");
+    let (_header, auth_world, mod_policy) =
+        load_authoritative_save_from_path(&save_path, &[]).expect("load authoritative save");
+    assert_eq!(auth_world.world().state_hash(), expected_pre_hash);
+    assert_eq!(auth_world.world().tick(), saved_tick);
+
+    let mut server = App::new();
+    server
+        .add_plugins((
+            MinimalPlugins,
+            ServerPlugins {
+                tick_duration: lightyear_tick_duration(),
+            },
+            ProtocolPlugin,
+            AuthoritativeServerPlugin,
+        ))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            20,
+        )))
+        .insert_resource(auth_world)
+        .insert_resource(mod_policy)
+        .insert_resource(JsonlDesyncLogger::disabled(
+            DesyncLogRole::HeadlessServer,
+            "server",
+        ))
+        .add_systems(Startup, |mut commands: Commands| {
+            spawn_netcode_udp_server(&mut commands, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        });
+    server.finish();
+    server.cleanup();
+    server.update();
+
+    let server_addr = server_bound_addr(&mut server);
+    let mut client = spawn_headless_udp_client_app(server_addr, 801, "SaveJoiner", None);
+
+    {
+        let mut apps = [&mut server, &mut client];
+        wait_until(&mut apps, Duration::from_secs(5), |views| {
+            let s = views[1].world().resource::<TestClientState>();
+            s.world.is_some() && s.peers.len() == 1
+        });
+    }
+
+    client
+        .world_mut()
+        .resource_mut::<TestClientState>()
+        .outbound_commands
+        .push((
+            PlayerCommand::PlaceBuilding {
+                pos: extra_tile,
+                kind: BuildingKind::Conduit,
+            },
+            false,
+        ));
+
+    {
+        let mut apps = [&mut server, &mut client];
+        wait_until(&mut apps, Duration::from_secs(6), |views| {
+            let sw = views[0].world().resource::<AuthoritativeSimWorld>().world();
+            let cs = views[1].world().resource::<TestClientState>();
+            sw.tick().0 >= 55
+                && cs.world.as_ref().is_some_and(|w| w.tick() == sw.tick())
+                && !cs.checksum_results.is_empty()
+        });
+    }
+
+    let sw = server.world().resource::<AuthoritativeSimWorld>().world();
+    let cs = client.world().resource::<TestClientState>();
+    let cw = cs.world.as_ref().expect("client world");
+    assert!(sw.building_at(extra_tile).is_some());
+    assert_eq!(sw.buildings().len(), 5);
+    assert!(cs.checksum_results.iter().all(|(_, ok)| *ok));
+    assert_eq!(sw.state_hash(), cw.state_hash());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn host_client_loaded_from_cpsave_syncs_remote_udp_peer_to_identical_state_hash() {
+    let (temp_dir, save_path, expected_pre_hash, extra_tile, saved_tick) =
+        build_saved_coop_cpsave("host_save");
+    let (_header, auth_world, mod_policy) =
+        load_authoritative_save_from_path(&save_path, &[]).expect("load authoritative save");
+    assert_eq!(auth_world.world().state_hash(), expected_pre_hash);
+    assert_eq!(auth_world.world().tick(), saved_tick);
+
+    let mut host = App::new();
+    host.add_plugins((
+        MinimalPlugins,
+        ServerPlugins {
+            tick_duration: lightyear_tick_duration(),
+        },
+        ClientPlugins {
+            tick_duration: lightyear_tick_duration(),
+        },
+        ProtocolPlugin,
+        AuthoritativeServerPlugin,
+        TestClientPlugin,
+    ))
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        20,
+    )))
+    .insert_resource(auth_world)
+    .insert_resource(mod_policy)
+    .insert_resource(TestClientState::new("HostSaveP1", false))
+    .insert_resource(JsonlDesyncLogger::disabled(
+        DesyncLogRole::Host,
+        "HostSaveP1",
+    ))
+    .add_systems(Startup, |mut commands: Commands| {
+        let server_entity =
+            spawn_netcode_udp_server(&mut commands, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let host_client = commands
+            .spawn((
+                Client,
+                LinkOf {
+                    endpoint: server_entity,
+                },
+                Linked,
+            ))
+            .id();
+        commands.trigger(Connect {
+            entity: host_client,
+        });
+    });
+    host.finish();
+    host.cleanup();
+    host.update();
+
+    let server_addr = server_bound_addr(&mut host);
+    let mut remote = spawn_headless_udp_client_app(server_addr, 802, "RemoteSaveP2", None);
+
+    {
+        let mut apps = [&mut host, &mut remote];
+        wait_until(&mut apps, Duration::from_secs(5), |views| {
+            let sh = views[0].world().resource::<TestClientState>();
+            let sr = views[1].world().resource::<TestClientState>();
+            sh.world.is_some() && sr.world.is_some() && sh.peers.len() == 2 && sr.peers.len() == 2
+        });
+    }
+
+    remote
+        .world_mut()
+        .resource_mut::<TestClientState>()
+        .outbound_commands
+        .push((
+            PlayerCommand::PlaceBuilding {
+                pos: extra_tile,
+                kind: BuildingKind::Conduit,
+            },
+            false,
+        ));
+
+    {
+        let mut apps = [&mut host, &mut remote];
+        wait_until(&mut apps, Duration::from_secs(6), |views| {
+            let auth = views[0].world().resource::<AuthoritativeSimWorld>().world();
+            let sh = views[0].world().resource::<TestClientState>();
+            let sr = views[1].world().resource::<TestClientState>();
+            auth.tick().0 >= 55
+                && sh.world.as_ref().is_some_and(|w| w.tick() == auth.tick())
+                && sr.world.as_ref().is_some_and(|w| w.tick() == auth.tick())
+                && !sh.checksum_results.is_empty()
+                && !sr.checksum_results.is_empty()
+        });
+    }
+
+    let auth = host.world().resource::<AuthoritativeSimWorld>().world();
+    let sh = host.world().resource::<TestClientState>();
+    let sr = remote.world().resource::<TestClientState>();
+    assert_eq!(auth.buildings().len(), 5);
+    assert!(sh.checksum_results.iter().all(|(_, ok)| *ok));
+    assert!(sr.checksum_results.iter().all(|(_, ok)| *ok));
+    assert_eq!(
+        auth.state_hash(),
+        sh.world.as_ref().expect("host world").state_hash()
+    );
+    assert_eq!(
+        auth.state_hash(),
+        sr.world.as_ref().expect("remote world").state_hash()
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

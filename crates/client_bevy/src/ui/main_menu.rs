@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,14 +11,22 @@ use bevy::app::AppExit;
 use bevy::ecs::system::SystemParam;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
-use sim_core::PlanetProfile;
+use net_protocol::{blake3_hex, sanitize_peer_name};
+use server_headless::check_udp_port_bindable;
+use sim_core::{PlanetProfile, PlayerId, compute_mod_set_hash, vanilla_mod_set_hash};
 
+use crate::cli::{generate_client_id, resolve_join_server_addr};
 use crate::hud::format_milli;
-use crate::net::{NetShutdownQueries, SessionMode, shutdown_active_network_session};
+use crate::net::{
+    ConnectionFailureNotice, NetShutdownQueries, SessionMode, abort_connecting_to_multiplayer,
+    shutdown_active_network_session,
+};
 use crate::paths::UserDirs;
-use crate::save_io::SaveCatalog;
+use crate::save_io::{SaveCatalog, load_slot, resolve_active_saves_dir, scan_saves_dir};
+use crate::settings::UserSettings;
 use crate::sim::HudToast;
 use crate::state::{ActiveSessionConfig, AppState, MenuScreen, PlayState};
+use crate::ui::connecting::cancel_reason;
 use crate::ui::pause_menu::PauseSubPanel;
 use crate::ui::save_browser::refresh_catalog_from_env;
 use crate::ui::widgets::{
@@ -25,11 +34,15 @@ use crate::ui::widgets::{
     menu_button_bundle, panel_frame_bundle, screen_backdrop_bundle, text_field_bundle,
 };
 use crate::ui::{
-    AssetsRootDir, MenuAction, MenuLayout, SavesRootDir, UiKeyboardSet, UiSyncSet, UiSystemSet,
-    UiTheme, UnavailableBehavior, menu_toast_banner_bundle,
+    AssetsRootDir, HostWorldMode, LobbyMenuAction, LobbyTab, MenuAction, MenuLayout, SavesRootDir,
+    UiKeyboardSet, UiSyncSet, UiSystemSet, UiTheme, UnavailableBehavior, menu_toast_banner_bundle,
 };
 
 const SEED_FIELD_ID: &str = "new_game_seed";
+const LOBBY_NAME_FIELD_ID: &str = "lobby_player_name";
+const LOBBY_HOST_PORT_FIELD_ID: &str = "lobby_host_port";
+const LOBBY_HOST_SEED_FIELD_ID: &str = "lobby_host_seed";
+const LOBBY_JOIN_ADDR_FIELD_ID: &str = "lobby_join_addr";
 
 /// Root marker for the Main Menu Home view.
 #[derive(Component, Reflect, Default)]
@@ -103,21 +116,135 @@ pub(crate) struct MenuDispatchCtx<'w, 's> {
     app_exit: MessageWriter<'w, AppExit>,
 }
 
+/// Root marker for the Multiplayer Co-op Lobby screen.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct MultiplayerMenuRoot;
+
+/// Tab selector button (`Host` / `Join`) inside [`MultiplayerMenuRoot`].
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct LobbyTabButton(pub LobbyTab);
+
+/// Container for the Host tab body inside [`MultiplayerMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct LobbyHostSection;
+
+/// Container for the Join tab body inside [`MultiplayerMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct LobbyJoinSection;
+
+/// Host world-source selector button (`NewPlanet` / `SavedSlot`).
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct HostModeButton(pub HostWorldMode);
+
+/// Container for Host -> New Planet controls.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct HostNewPlanetSection;
+
+/// Container for Host -> Saved Colony selector.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct HostSavedSlotSection;
+
+/// Selectable planet button inside the Multiplayer Host tab.
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct HostPlanetOption(pub usize);
+
+/// Selectable save-slot button inside the Multiplayer Host tab.
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct HostSaveOption(pub usize);
+
+/// Marker for planetary telemetry text in the Multiplayer Host tab.
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct HostPlanetStatsText;
+
+/// Inline validation / connection-failure banner container inside [`MultiplayerMenuRoot`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct LobbyErrorBanner;
+
+/// Text node inside [`LobbyErrorBanner`].
+#[derive(Component, Reflect, Default)]
+#[reflect(Component)]
+pub struct LobbyErrorBannerText;
+
+/// Draft state for the Multiplayer Host/Join co-op lobby pre-populated from `UserSettings::multiplayer`.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct LobbyDraft {
+    pub active_tab: LobbyTab,
+    pub host_world_mode: HostWorldMode,
+    pub player_name: String,
+    pub host_port: String,
+    pub host_seed: String,
+    pub join_addr: String,
+    pub planets: Vec<PlanetEntry>,
+    pub selected_planet_idx: usize,
+    pub selected_save_idx: usize,
+    pub rng_counter: u64,
+    pub status_error: Option<String>,
+}
+
+impl LobbyDraft {
+    #[must_use]
+    pub fn selected_planet(&self) -> Option<&PlanetEntry> {
+        self.planets.get(self.selected_planet_idx)
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct LobbyDispatchCtx<'w, 's> {
+    app_state: Res<'w, State<AppState>>,
+    next_app_state: ResMut<'w, NextState<AppState>>,
+    next_menu_screen: Option<ResMut<'w, NextState<MenuScreen>>>,
+    session_config: ResMut<'w, ActiveSessionConfig>,
+    lobby: ResMut<'w, LobbyDraft>,
+    settings: ResMut<'w, UserSettings>,
+    user_dirs: Option<Res<'w, UserDirs>>,
+    saves_root: Option<Res<'w, SavesRootDir>>,
+    catalog: ResMut<'w, SaveCatalog>,
+    notice: ResMut<'w, ConnectionFailureNotice>,
+    focused: ResMut<'w, FocusedField>,
+    toast: ResMut<'w, HudToast>,
+    fields: Query<'w, 's, &'static mut TextField>,
+}
+
 /// Register Main Menu lifecycle systems, `Esc` navigation, and centralized action dispatch.
 pub(crate) fn register_main_menu_plugin(app: &mut App) {
     app.register_type::<MainMenuRoot>()
         .register_type::<NewGameMenuRoot>()
         .register_type::<AboutMenuRoot>()
         .register_type::<PlaceholderScreenRoot>()
+        .register_type::<MultiplayerMenuRoot>()
+        .register_type::<LobbyTabButton>()
+        .register_type::<LobbyHostSection>()
+        .register_type::<LobbyJoinSection>()
+        .register_type::<HostModeButton>()
+        .register_type::<HostNewPlanetSection>()
+        .register_type::<HostSavedSlotSection>()
+        .register_type::<HostPlanetOption>()
+        .register_type::<HostSaveOption>()
+        .register_type::<HostPlanetStatsText>()
+        .register_type::<LobbyErrorBanner>()
+        .register_type::<LobbyErrorBannerText>()
         .register_type::<PlanetListOption>()
         .register_type::<PlanetStatsText>()
         .register_type::<SeedValidationText>()
         .init_resource::<NewGameState>()
+        .init_resource::<LobbyDraft>()
         .add_systems(OnEnter(MenuScreen::Home), spawn_home_menu)
         .add_systems(OnEnter(MenuScreen::NewGame), spawn_new_game_menu)
         .add_systems(OnExit(MenuScreen::NewGame), clear_menu_focus)
+        .add_systems(OnEnter(MenuScreen::Multiplayer), spawn_multiplayer_menu)
+        .add_systems(OnExit(MenuScreen::Multiplayer), clear_menu_focus)
         .add_systems(OnEnter(MenuScreen::About), spawn_about_menu)
-        .add_systems(OnEnter(MenuScreen::Multiplayer), spawn_placeholder_screen)
         .add_systems(OnEnter(MenuScreen::Mods), spawn_placeholder_screen)
         .add_systems(OnExit(AppState::MainMenu), clear_menu_focus)
         .add_systems(
@@ -128,15 +255,17 @@ pub(crate) fn register_main_menu_plugin(app: &mut App) {
         )
         .add_systems(
             Update,
-            dispatch_menu_actions
+            (dispatch_menu_actions, dispatch_lobby_actions)
                 .in_set(UiSystemSet::DispatchActions)
                 .run_if(on_message::<MenuAction>),
         )
         .add_systems(
             Update,
-            sync_new_game_visuals
-                .in_set(UiSyncSet::DomainState)
-                .run_if(in_state(MenuScreen::NewGame)),
+            (
+                sync_new_game_visuals.run_if(in_state(MenuScreen::NewGame)),
+                sync_multiplayer_visuals.run_if(in_state(MenuScreen::Multiplayer)),
+            )
+                .in_set(UiSyncSet::DomainState),
         );
 }
 
@@ -223,8 +352,12 @@ fn spawn_home_menu(
     saves_root: Option<Res<SavesRootDir>>,
     user_dirs: Option<Res<UserDirs>>,
     mut catalog: ResMut<SaveCatalog>,
+    mut notice: ResMut<ConnectionFailureNotice>,
+    mut lobby: ResMut<LobbyDraft>,
     toast: Res<HudToast>,
 ) {
+    notice.0 = None;
+    lobby.status_error = None;
     refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
     let latest_save = catalog.newest().map(|e| (&e.path, &e.header));
     let saves_exist = catalog.has_saves();
@@ -538,6 +671,606 @@ fn spawn_new_game_menu(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_multiplayer_menu(
+    mut commands: Commands,
+    theme: Res<UiTheme>,
+    assets_dir: Res<AssetsRootDir>,
+    saves_root: Option<Res<SavesRootDir>>,
+    user_dirs: Option<Res<UserDirs>>,
+    session_config: Res<ActiveSessionConfig>,
+    settings: Res<UserSettings>,
+    mut catalog: ResMut<SaveCatalog>,
+    mut lobby: ResMut<LobbyDraft>,
+    mut notice: ResMut<ConnectionFailureNotice>,
+    toast: Res<HudToast>,
+) {
+    refresh_catalog_from_env(saves_root.as_deref(), user_dirs.as_deref(), &mut catalog);
+    lobby.planets =
+        discover_planets_with_mod_dirs(&assets_dir.0, &[], &session_config.default_profile);
+    if lobby.selected_planet_idx >= lobby.planets.len() {
+        lobby.selected_planet_idx = 0;
+    }
+    if lobby.selected_save_idx >= catalog.entries.len() {
+        lobby.selected_save_idx = 0;
+    }
+
+    lobby.player_name = settings.multiplayer.player_name.clone();
+    lobby.host_port = settings.multiplayer.default_port.to_string();
+    lobby.join_addr = settings.multiplayer.last_join_addr.clone();
+    lobby.host_seed = lobby
+        .selected_planet()
+        .map_or_else(|| "42".to_owned(), |entry| entry.profile.seed.to_string());
+
+    if let Some(err_msg) = notice.0.take() {
+        lobby.active_tab = LobbyTab::Join;
+        lobby.status_error = Some(err_msg);
+    } else {
+        lobby.status_error = None;
+    }
+
+    let selected_planet = &lobby.planets[lobby.selected_planet_idx];
+    let initial_stats = format_planet_stats(selected_planet);
+    let mod_hash_hex = blake3_hex(&vanilla_mod_set_hash());
+    let (err_display, err_vis, err_text) = match &lobby.status_error {
+        Some(msg) => (Display::Flex, Visibility::Visible, format!("! {msg}")),
+        None => (Display::None, Visibility::Hidden, String::new()),
+    };
+
+    commands
+        .spawn((
+            screen_backdrop_bundle("MultiplayerMenuRoot", &theme, false, None),
+            MultiplayerMenuRoot,
+            DespawnOnExit(MenuScreen::Multiplayer),
+        ))
+        .with_children(|root| {
+            root.spawn(panel_frame_bundle("MultiplayerPanel", &theme, 780.0, 12.0))
+                .with_children(|panel| {
+                    panel.spawn((
+                        Name::new("MultiplayerTitle"),
+                        Text::new("CO-OP MULTIPLAYER LOBBY"),
+                        theme.text_font(theme.font_size_heading_px),
+                        TextColor(theme.text_title.to_color()),
+                        Pickable::IGNORE,
+                    ));
+                    panel.spawn((
+                        Name::new("MultiplayerSubtitle"),
+                        Text::new(
+                            "Host a shared-company Martian expedition or connect to a peer over UDP.",
+                        ),
+                        theme.text_font(theme.font_size_small_px),
+                        TextColor(theme.text_secondary.to_color()),
+                        Pickable::IGNORE,
+                    ));
+                    panel.spawn(menu_toast_banner_bundle(&theme, &toast));
+                    panel.spawn((
+                        Name::new("LobbyErrorBanner"),
+                        LobbyErrorBanner,
+                        err_vis,
+                        Node {
+                            display: err_display,
+                            width: percent(100),
+                            padding: UiRect::axes(px(12.0), px(7.0)),
+                            border: UiRect::all(px(theme.border_width_px)),
+                            border_radius: BorderRadius::all(CornerRadius::circular(px(
+                                theme.corner_radius_px,
+                            ))),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.24, 0.06, 0.06, 0.92)),
+                        BorderColor::all(theme.accent_danger.to_color()),
+                        Pickable::IGNORE,
+                        children![(
+                            Name::new("LobbyErrorBannerText"),
+                            LobbyErrorBannerText,
+                            Text::new(err_text),
+                            theme.text_font(theme.font_size_small_px),
+                            TextColor(Color::srgb(1.0, 0.82, 0.78)),
+                            Pickable::IGNORE,
+                        )],
+                    ));
+
+                    // Shared callsign + Host/Join tab switcher.
+                    panel
+                        .spawn(Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            column_gap: px(12.0),
+                            ..default()
+                        })
+                        .with_children(|top_row| {
+                            top_row
+                                .spawn(Node {
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(8.0),
+                                    ..default()
+                                })
+                                .with_children(|name_group| {
+                                    name_group.spawn((
+                                        Text::new("Callsign:"),
+                                        theme.text_font(theme.font_size_body_px),
+                                        TextColor(theme.text_secondary.to_color()),
+                                        Pickable::IGNORE,
+                                    ));
+                                    name_group.spawn(text_field_bundle(
+                                        "LobbyPlayerNameField",
+                                        TextField {
+                                            id: LOBBY_NAME_FIELD_ID,
+                                            value: lobby.player_name.clone(),
+                                            placeholder: "Player".to_owned(),
+                                            max_len: 16,
+                                            filter: InputFilter::AnyPrintable,
+                                        },
+                                        210.0,
+                                        &theme,
+                                    ));
+                                });
+                            top_row
+                                .spawn(Node {
+                                    flex_direction: FlexDirection::Row,
+                                    column_gap: px(8.0),
+                                    ..default()
+                                })
+                                .with_children(|tabs| {
+                                    tabs.spawn((
+                                        LobbyTabButton(LobbyTab::Host),
+                                        menu_button_bundle(
+                                            "LobbyHostTabBtn".to_owned(),
+                                            "Host Game",
+                                            Some("SERVER"),
+                                            MenuAction::Lobby(LobbyMenuAction::SelectTab(
+                                                LobbyTab::Host,
+                                            )),
+                                            false,
+                                            lobby.active_tab == LobbyTab::Host,
+                                            px(185.0),
+                                            &theme,
+                                        ),
+                                    ));
+                                    tabs.spawn((
+                                        LobbyTabButton(LobbyTab::Join),
+                                        menu_button_bundle(
+                                            "LobbyJoinTabBtn".to_owned(),
+                                            "Join Game",
+                                            Some("CLIENT"),
+                                            MenuAction::Lobby(LobbyMenuAction::SelectTab(
+                                                LobbyTab::Join,
+                                            )),
+                                            false,
+                                            lobby.active_tab == LobbyTab::Join,
+                                            px(185.0),
+                                            &theme,
+                                        ),
+                                    ));
+                                });
+                        });
+
+                    // HOST TAB BODY.
+                    panel
+                        .spawn((
+                            Name::new("LobbyHostSection"),
+                            LobbyHostSection,
+                            Node {
+                                display: if lobby.active_tab == LobbyTab::Host {
+                                    Display::Flex
+                                } else {
+                                    Display::None
+                                },
+                                width: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(10.0),
+                                ..default()
+                            },
+                        ))
+                        .with_children(|host| {
+                            host.spawn(Node {
+                                width: percent(100),
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                column_gap: px(12.0),
+                                ..default()
+                            })
+                            .with_children(|cfg_row| {
+                                cfg_row
+                                    .spawn(Node {
+                                        flex_direction: FlexDirection::Row,
+                                        align_items: AlignItems::Center,
+                                        column_gap: px(8.0),
+                                        ..default()
+                                    })
+                                    .with_children(|port_group| {
+                                        port_group.spawn((
+                                            Text::new("UDP Port:"),
+                                            theme.text_font(theme.font_size_body_px),
+                                            TextColor(theme.text_secondary.to_color()),
+                                            Pickable::IGNORE,
+                                        ));
+                                        port_group.spawn(text_field_bundle(
+                                            "LobbyHostPortField",
+                                            TextField {
+                                                id: LOBBY_HOST_PORT_FIELD_ID,
+                                                value: lobby.host_port.clone(),
+                                                placeholder: "5000".to_owned(),
+                                                max_len: 5,
+                                                filter: InputFilter::DigitsOnly,
+                                            },
+                                            110.0,
+                                            &theme,
+                                        ));
+                                    });
+                                cfg_row
+                                    .spawn(Node {
+                                        flex_direction: FlexDirection::Row,
+                                        column_gap: px(8.0),
+                                        ..default()
+                                    })
+                                    .with_children(|mode_btns| {
+                                        mode_btns.spawn((
+                                            HostModeButton(HostWorldMode::NewPlanet),
+                                            menu_button_bundle(
+                                                "HostModeNewPlanetBtn".to_owned(),
+                                                "New Planet",
+                                                None,
+                                                MenuAction::Lobby(
+                                                    LobbyMenuAction::SelectHostWorldMode(
+                                                        HostWorldMode::NewPlanet,
+                                                    ),
+                                                ),
+                                                false,
+                                                lobby.host_world_mode
+                                                    == HostWorldMode::NewPlanet,
+                                                px(165.0),
+                                                &theme,
+                                            ),
+                                        ));
+                                        mode_btns.spawn((
+                                            HostModeButton(HostWorldMode::SavedSlot),
+                                            menu_button_bundle(
+                                                "HostModeSavedSlotBtn".to_owned(),
+                                                "Saved Colony",
+                                                Some(".cpsave"),
+                                                MenuAction::Lobby(
+                                                    LobbyMenuAction::SelectHostWorldMode(
+                                                        HostWorldMode::SavedSlot,
+                                                    ),
+                                                ),
+                                                false,
+                                                lobby.host_world_mode
+                                                    == HostWorldMode::SavedSlot,
+                                                px(210.0),
+                                                &theme,
+                                            ),
+                                        ));
+                                    });
+                            });
+
+                            // Host -> New Planet sub-view.
+                            host.spawn((
+                                Name::new("HostNewPlanetSection"),
+                                HostNewPlanetSection,
+                                Node {
+                                    display: if lobby.host_world_mode == HostWorldMode::NewPlanet {
+                                        Display::Flex
+                                    } else {
+                                        Display::None
+                                    },
+                                    width: percent(100),
+                                    flex_direction: FlexDirection::Row,
+                                    column_gap: px(16.0),
+                                    align_items: AlignItems::Stretch,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|columns| {
+                                columns
+                                    .spawn(Node {
+                                        width: px(250.0),
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: px(6.0),
+                                        ..default()
+                                    })
+                                    .with_children(|list| {
+                                        for (idx, entry) in lobby.planets.iter().enumerate() {
+                                            let dims = format!(
+                                                "{}x{}",
+                                                entry.profile.width, entry.profile.height
+                                            );
+                                            list.spawn((
+                                                HostPlanetOption(idx),
+                                                menu_button_bundle(
+                                                    format!("HostPlanet_{}", entry.profile.id),
+                                                    entry.profile.name.clone(),
+                                                    Some(dims.as_str()),
+                                                    MenuAction::Lobby(
+                                                        LobbyMenuAction::SelectHostPlanet(idx),
+                                                    ),
+                                                    false,
+                                                    idx == lobby.selected_planet_idx,
+                                                    percent(100),
+                                                    &theme,
+                                                ),
+                                            ));
+                                        }
+                                    });
+                                columns
+                                    .spawn((
+                                        Node {
+                                            flex_grow: 1.0,
+                                            padding: UiRect::all(px(14.0)),
+                                            border: UiRect::all(px(theme.border_width_px)),
+                                            border_radius: BorderRadius::all(
+                                                CornerRadius::circular(px(theme.corner_radius_px)),
+                                            ),
+                                            flex_direction: FlexDirection::Column,
+                                            row_gap: px(10.0),
+                                            ..default()
+                                        },
+                                        BackgroundColor(theme.card_bg.to_color()),
+                                        BorderColor::all(theme.button_border.to_color()),
+                                    ))
+                                    .with_children(|details| {
+                                        details.spawn((
+                                            Name::new("HostPlanetStatsText"),
+                                            HostPlanetStatsText,
+                                            Text::new(initial_stats),
+                                            theme.text_font(theme.font_size_small_px),
+                                            TextColor(theme.text_primary.to_color()),
+                                            Pickable::IGNORE,
+                                        ));
+                                        details
+                                            .spawn(Node {
+                                                width: percent(100),
+                                                flex_direction: FlexDirection::Row,
+                                                align_items: AlignItems::Center,
+                                                column_gap: px(8.0),
+                                                ..default()
+                                            })
+                                            .with_children(|seed_row| {
+                                                seed_row.spawn((
+                                                    Text::new("Seed:"),
+                                                    theme.text_font(theme.font_size_small_px),
+                                                    TextColor(theme.text_secondary.to_color()),
+                                                    Pickable::IGNORE,
+                                                ));
+                                                seed_row.spawn(text_field_bundle(
+                                                    "LobbyHostSeedField",
+                                                    TextField {
+                                                        id: LOBBY_HOST_SEED_FIELD_ID,
+                                                        value: lobby.host_seed.clone(),
+                                                        placeholder: "u64 seed".to_owned(),
+                                                        max_len: 20,
+                                                        filter: InputFilter::DigitsOnly,
+                                                    },
+                                                    210.0,
+                                                    &theme,
+                                                ));
+                                                seed_row.spawn(menu_button_bundle(
+                                                    "LobbyHostRandomSeedBtn".to_owned(),
+                                                    "Randomize",
+                                                    None,
+                                                    MenuAction::Lobby(
+                                                        LobbyMenuAction::RandomizeHostSeed,
+                                                    ),
+                                                    false,
+                                                    false,
+                                                    px(120.0),
+                                                    &theme,
+                                                ));
+                                            });
+                                    });
+                            });
+
+                            // Host -> Saved Colony sub-view.
+                            host.spawn((
+                                Name::new("HostSavedSlotSection"),
+                                HostSavedSlotSection,
+                                Node {
+                                    display: if lobby.host_world_mode == HostWorldMode::SavedSlot {
+                                        Display::Flex
+                                    } else {
+                                        Display::None
+                                    },
+                                    width: percent(100),
+                                    max_height: px(220.0),
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: px(6.0),
+                                    overflow: Overflow::scroll_y(),
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|saves| {
+                                if catalog.entries.is_empty() {
+                                    saves.spawn((
+                                        Text::new(
+                                            "No valid .cpsave files found. Save a Solo/Host colony first or choose New Planet.",
+                                        ),
+                                        theme.text_font(theme.font_size_small_px),
+                                        TextColor(theme.text_muted.to_color()),
+                                        Pickable::IGNORE,
+                                    ));
+                                } else {
+                                    for (idx, entry) in catalog.entries.iter().enumerate() {
+                                        let label = format!(
+                                            "{} ({})  |  {}  |  Tick {}  |  {} cr",
+                                            entry.header.save_name,
+                                            entry.slot,
+                                            entry.header.planet_name,
+                                            entry.header.tick.0,
+                                            format_milli(entry.header.credits_milli, false),
+                                        );
+                                        let badge = if entry.mod_compatible {
+                                            None
+                                        } else {
+                                            Some("MOD MISMATCH")
+                                        };
+                                        saves.spawn((
+                                            HostSaveOption(idx),
+                                            menu_button_bundle(
+                                                format!("HostSaveSlot_{}", entry.slot),
+                                                label,
+                                                badge,
+                                                MenuAction::Lobby(
+                                                    LobbyMenuAction::SelectHostSave(idx),
+                                                ),
+                                                !entry.mod_compatible,
+                                                idx == lobby.selected_save_idx,
+                                                percent(100),
+                                                &theme,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            });
+
+                            host.spawn(Node {
+                                width: percent(100),
+                                margin: UiRect::top(px(4.0)),
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            })
+                            .with_children(|footer| {
+                                footer.spawn(menu_button_bundle(
+                                    "LobbyHostBackBtn".to_owned(),
+                                    "Back",
+                                    Some("ESC"),
+                                    MenuAction::OpenScreen(MenuScreen::Home),
+                                    false,
+                                    false,
+                                    px(160.0),
+                                    &theme,
+                                ));
+                                footer.spawn(menu_button_bundle(
+                                    "LobbyStartHostBtn".to_owned(),
+                                    "Start Host",
+                                    Some("UDP"),
+                                    MenuAction::Lobby(LobbyMenuAction::StartHost),
+                                    false,
+                                    true,
+                                    px(210.0),
+                                    &theme,
+                                ));
+                            });
+                        });
+
+                    // JOIN TAB BODY.
+                    panel
+                        .spawn((
+                            Name::new("LobbyJoinSection"),
+                            LobbyJoinSection,
+                            Node {
+                                display: if lobby.active_tab == LobbyTab::Join {
+                                    Display::Flex
+                                } else {
+                                    Display::None
+                                },
+                                width: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(12.0),
+                                ..default()
+                            },
+                        ))
+                        .with_children(|join| {
+                            join.spawn((
+                                Node {
+                                    width: percent(100),
+                                    padding: UiRect::all(px(14.0)),
+                                    border: UiRect::all(px(theme.border_width_px)),
+                                    border_radius: BorderRadius::all(CornerRadius::circular(px(
+                                        theme.corner_radius_px,
+                                    ))),
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: px(10.0),
+                                    ..default()
+                                },
+                                BackgroundColor(theme.card_bg.to_color()),
+                                BorderColor::all(theme.button_border.to_color()),
+                            ))
+                            .with_children(|card| {
+                                card.spawn((
+                                    Text::new("REMOTE SERVER ADDRESS"),
+                                    theme.text_font(theme.font_size_small_px),
+                                    TextColor(theme.accent_amber.to_color()),
+                                    Pickable::IGNORE,
+                                ));
+                                card.spawn(Node {
+                                    width: percent(100),
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(10.0),
+                                    ..default()
+                                })
+                                .with_children(|addr_row| {
+                                    addr_row.spawn((
+                                        Text::new("Host <ip:port>:"),
+                                        theme.text_font(theme.font_size_body_px),
+                                        TextColor(theme.text_secondary.to_color()),
+                                        Pickable::IGNORE,
+                                    ));
+                                    addr_row.spawn(text_field_bundle(
+                                        "LobbyJoinAddrField",
+                                        TextField {
+                                            id: LOBBY_JOIN_ADDR_FIELD_ID,
+                                            value: lobby.join_addr.clone(),
+                                            placeholder: "127.0.0.1:5000".to_owned(),
+                                            max_len: 64,
+                                            filter: InputFilter::HostPort,
+                                        },
+                                        340.0,
+                                        &theme,
+                                    ));
+                                });
+                                card.spawn((
+                                    Text::new(format!(
+                                        "Local mod_set_hash: {} (enforced during ClientHello)",
+                                        &mod_hash_hex[..12]
+                                    )),
+                                    theme.text_font(theme.font_size_small_px),
+                                    TextColor(theme.text_muted.to_color()),
+                                    Pickable::IGNORE,
+                                ));
+                            });
+
+                            join.spawn(Node {
+                                width: percent(100),
+                                margin: UiRect::top(px(4.0)),
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            })
+                            .with_children(|footer| {
+                                footer.spawn(menu_button_bundle(
+                                    "LobbyJoinBackBtn".to_owned(),
+                                    "Back",
+                                    Some("ESC"),
+                                    MenuAction::OpenScreen(MenuScreen::Home),
+                                    false,
+                                    false,
+                                    px(160.0),
+                                    &theme,
+                                ));
+                                footer.spawn(menu_button_bundle(
+                                    "LobbyConnectBtn".to_owned(),
+                                    "Connect",
+                                    Some("UDP"),
+                                    MenuAction::Lobby(LobbyMenuAction::StartJoin),
+                                    false,
+                                    true,
+                                    px(210.0),
+                                    &theme,
+                                ));
+                            });
+                        });
+                });
+        });
+}
+
 fn spawn_about_menu(mut commands: Commands, theme: Res<UiTheme>) {
     let version_line = format!(
         "Version v{}  |  Isometric ASCII Factory & Rival Economic Strategy",
@@ -767,7 +1500,10 @@ fn dispatch_menu_actions(
 ) {
     for action in actions.read() {
         match action {
-            MenuAction::ContinueLatestSave | MenuAction::Saves(_) | MenuAction::Settings(_) => {}
+            MenuAction::ContinueLatestSave
+            | MenuAction::Saves(_)
+            | MenuAction::Settings(_)
+            | MenuAction::Lobby(_) => {}
             MenuAction::OpenScreen(screen) => {
                 ctx.focused.0 = None;
                 if *ctx.app_state.get() == AppState::MainMenu
@@ -867,12 +1603,258 @@ fn handle_start_solo_game(ctx: &mut MenuDispatchCtx<'_, '_>) {
     ctx.next_app_state.set_if_different(AppState::InGame);
 }
 
-fn set_seed_field(fields: &mut Query<'_, '_, &'static mut TextField>, value: &str) {
-    for mut field in fields.iter_mut() {
-        if field.id == SEED_FIELD_ID {
-            field.value = value.to_owned();
+fn dispatch_lobby_actions(
+    mut actions: MessageReader<MenuAction>,
+    mut ctx: LobbyDispatchCtx<'_, '_>,
+) {
+    for action in actions.read() {
+        let MenuAction::Lobby(lobby_action) = action else {
+            continue;
+        };
+        match lobby_action {
+            LobbyMenuAction::SelectTab(tab) => {
+                ctx.focused.0 = None;
+                ctx.lobby.active_tab = *tab;
+                ctx.lobby.status_error = None;
+            }
+            LobbyMenuAction::SelectHostWorldMode(mode) => {
+                ctx.focused.0 = None;
+                ctx.lobby.host_world_mode = *mode;
+                ctx.lobby.status_error = None;
+            }
+            LobbyMenuAction::SelectHostPlanet(idx) => {
+                if let Some(seed_str) = ctx
+                    .lobby
+                    .planets
+                    .get(*idx)
+                    .map(|entry| entry.profile.seed.to_string())
+                {
+                    ctx.lobby.selected_planet_idx = *idx;
+                    ctx.lobby.host_seed = seed_str.clone();
+                    ctx.lobby.status_error = None;
+                    set_field_by_id(&mut ctx.fields, LOBBY_HOST_SEED_FIELD_ID, &seed_str);
+                }
+            }
+            LobbyMenuAction::RandomizeHostSeed => {
+                let next_seed = generate_random_seed(&mut ctx.lobby.rng_counter).to_string();
+                ctx.lobby.host_seed = next_seed.clone();
+                ctx.lobby.status_error = None;
+                set_field_by_id(&mut ctx.fields, LOBBY_HOST_SEED_FIELD_ID, &next_seed);
+            }
+            LobbyMenuAction::SelectHostSave(idx) => {
+                if *idx < ctx.catalog.entries.len() {
+                    ctx.lobby.selected_save_idx = *idx;
+                    ctx.lobby.status_error = None;
+                }
+            }
+            LobbyMenuAction::StartHost => handle_start_host(&mut ctx),
+            LobbyMenuAction::StartJoin => handle_start_join(&mut ctx),
+            LobbyMenuAction::CancelConnecting => {
+                if *ctx.app_state.get() == AppState::Connecting {
+                    ctx.focused.0 = None;
+                    let reason = cancel_reason(&ctx.session_config);
+                    abort_connecting_to_multiplayer(
+                        reason,
+                        &mut ctx.notice,
+                        &mut ctx.toast,
+                        &mut ctx.next_app_state,
+                        ctx.next_menu_screen.as_deref_mut(),
+                    );
+                }
+            }
         }
     }
+}
+
+fn read_lobby_field(ctx: &LobbyDispatchCtx<'_, '_>, id: &'static str, fallback: &str) -> String {
+    ctx.fields
+        .iter()
+        .find(|f| f.id == id)
+        .map_or_else(|| fallback.to_owned(), |f| f.value.clone())
+}
+
+fn set_lobby_error(ctx: &mut LobbyDispatchCtx<'_, '_>, msg: impl Into<String>) {
+    let text = msg.into();
+    ctx.lobby.status_error = Some(text.clone());
+    ctx.toast.error(text);
+}
+
+fn validate_lobby_player_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return Err("Player callsign must not be empty".to_owned());
+    }
+    Ok(sanitize_peer_name(trimmed, PlayerId(1)))
+}
+
+fn persist_lobby_settings(ctx: &mut LobbyDispatchCtx<'_, '_>) {
+    ctx.settings.multiplayer = ctx.settings.multiplayer.clone().sanitized();
+    if let Some(ref dirs) = ctx.user_dirs
+        && let Err(err) = ctx.settings.persist(dirs)
+    {
+        warn!("Failed to persist multiplayer settings: {err}");
+    }
+}
+
+fn handle_start_host(ctx: &mut LobbyDispatchCtx<'_, '_>) {
+    let raw_name = read_lobby_field(ctx, LOBBY_NAME_FIELD_ID, &ctx.lobby.player_name);
+    let clean_name = match validate_lobby_player_name(&raw_name) {
+        Ok(name) => name,
+        Err(err) => {
+            set_lobby_error(ctx, err);
+            return;
+        }
+    };
+    ctx.lobby.player_name = clean_name.clone();
+
+    let raw_port = read_lobby_field(ctx, LOBBY_HOST_PORT_FIELD_ID, &ctx.lobby.host_port);
+    let port: u16 = match raw_port.trim().parse::<u16>() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            set_lobby_error(ctx, "Host UDP port must be an integer between 1 and 65535");
+            return;
+        }
+    };
+    ctx.lobby.host_port = port.to_string();
+
+    let session_config = match ctx.lobby.host_world_mode {
+        HostWorldMode::NewPlanet => {
+            let Some(entry) = ctx.lobby.selected_planet() else {
+                set_lobby_error(ctx, "Select a valid planet profile before hosting");
+                return;
+            };
+            let mut profile = entry.profile.clone();
+            let raw_seed = read_lobby_field(ctx, LOBBY_HOST_SEED_FIELD_ID, &ctx.lobby.host_seed);
+            if !raw_seed.trim().is_empty() {
+                match raw_seed.trim().parse::<u64>() {
+                    Ok(parsed) => profile.seed = parsed,
+                    Err(_) => {
+                        set_lobby_error(
+                            ctx,
+                            "Seed must be an integer between 0 and 18446744073709551615",
+                        );
+                        return;
+                    }
+                }
+            }
+            if let Err(err) = profile.validate() {
+                set_lobby_error(ctx, format!("Invalid planet configuration: {err}"));
+                return;
+            }
+            let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+            ActiveSessionConfig::host_profile(profile, bind_addr, clean_name.clone())
+        }
+        HostWorldMode::SavedSlot => {
+            let Some(saves_dir) =
+                resolve_active_saves_dir(ctx.saves_root.as_deref(), ctx.user_dirs.as_deref())
+            else {
+                set_lobby_error(ctx, "Saves directory is unavailable");
+                return;
+            };
+            let Some(entry) = ctx
+                .catalog
+                .entries
+                .get(ctx.lobby.selected_save_idx)
+                .cloned()
+            else {
+                set_lobby_error(ctx, "Select a valid .cpsave slot before hosting");
+                return;
+            };
+            match load_slot(&saves_dir, &entry.slot, &[]) {
+                Ok((header, world)) => {
+                    let mod_hash = compute_mod_set_hash(&header.active_mods);
+                    let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+                    ActiveSessionConfig::host_world(
+                        world.profile().clone(),
+                        world,
+                        bind_addr,
+                        clean_name.clone(),
+                        mod_hash,
+                    )
+                }
+                Err(err) => {
+                    *ctx.catalog = scan_saves_dir(&saves_dir, &[]);
+                    set_lobby_error(ctx, format!("Failed to load '{}': {err}", entry.slot));
+                    return;
+                }
+            }
+        }
+    };
+
+    let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    if let Err(err) = check_udp_port_bindable(bind_addr) {
+        set_lobby_error(ctx, format!("UDP port {port} is unavailable: {err}"));
+        return;
+    }
+
+    ctx.settings.multiplayer.player_name = clean_name;
+    ctx.settings.multiplayer.default_port = port;
+    persist_lobby_settings(ctx);
+
+    ctx.lobby.status_error = None;
+    ctx.notice.0 = None;
+    ctx.focused.0 = None;
+    *ctx.session_config = session_config;
+    ctx.next_app_state.set_if_different(AppState::InGame);
+}
+
+fn handle_start_join(ctx: &mut LobbyDispatchCtx<'_, '_>) {
+    let raw_name = read_lobby_field(ctx, LOBBY_NAME_FIELD_ID, &ctx.lobby.player_name);
+    let clean_name = match validate_lobby_player_name(&raw_name) {
+        Ok(name) => name,
+        Err(err) => {
+            set_lobby_error(ctx, err);
+            return;
+        }
+    };
+    ctx.lobby.player_name = clean_name.clone();
+
+    let raw_addr = read_lobby_field(ctx, LOBBY_JOIN_ADDR_FIELD_ID, &ctx.lobby.join_addr);
+    let server_addr = match resolve_join_server_addr(&raw_addr) {
+        Ok(addr) => addr,
+        Err(err) => {
+            set_lobby_error(ctx, err);
+            return;
+        }
+    };
+    let trimmed_addr = raw_addr.trim().to_owned();
+    ctx.lobby.join_addr = trimmed_addr.clone();
+
+    ctx.settings.multiplayer.player_name = clean_name.clone();
+    ctx.settings.multiplayer.last_join_addr = trimmed_addr;
+    persist_lobby_settings(ctx);
+
+    ctx.lobby.status_error = None;
+    ctx.notice.0 = None;
+    ctx.focused.0 = None;
+    let default_profile = ctx.session_config.default_profile.clone();
+    *ctx.session_config = ActiveSessionConfig::join(
+        default_profile,
+        server_addr,
+        clean_name,
+        generate_client_id(),
+    );
+    ctx.next_app_state.set_if_different(AppState::Connecting);
+}
+
+fn set_field_by_id(
+    fields: &mut Query<'_, '_, &'static mut TextField>,
+    id: &'static str,
+    val: &str,
+) {
+    for mut field in fields.iter_mut() {
+        if field.id == id {
+            field.value = val.to_owned();
+        }
+    }
+}
+
+fn set_seed_field(fields: &mut Query<'_, '_, &'static mut TextField>, value: &str) {
+    set_field_by_id(fields, SEED_FIELD_ID, value);
 }
 
 fn generate_random_seed(counter: &mut u64) -> u64 {
@@ -931,6 +1913,172 @@ fn sync_new_game_visuals(
                 err_text.clear();
                 *vis = Visibility::Hidden;
             }
+        }
+    }
+}
+
+type LobbyHostSectionFilter = (
+    With<LobbyHostSection>,
+    Without<LobbyJoinSection>,
+    Without<HostNewPlanetSection>,
+    Without<HostSavedSlotSection>,
+    Without<LobbyErrorBanner>,
+);
+type LobbyJoinSectionFilter = (
+    With<LobbyJoinSection>,
+    Without<LobbyHostSection>,
+    Without<HostNewPlanetSection>,
+    Without<HostSavedSlotSection>,
+    Without<LobbyErrorBanner>,
+);
+type HostNewPlanetSectionFilter = (
+    With<HostNewPlanetSection>,
+    Without<LobbyHostSection>,
+    Without<LobbyJoinSection>,
+    Without<HostSavedSlotSection>,
+    Without<LobbyErrorBanner>,
+);
+type HostSavedSlotSectionFilter = (
+    With<HostSavedSlotSection>,
+    Without<LobbyHostSection>,
+    Without<LobbyJoinSection>,
+    Without<HostNewPlanetSection>,
+    Without<LobbyErrorBanner>,
+);
+type LobbyErrorBannerFilter = (
+    With<LobbyErrorBanner>,
+    Without<LobbyHostSection>,
+    Without<LobbyJoinSection>,
+    Without<HostNewPlanetSection>,
+    Without<HostSavedSlotSection>,
+);
+type HostStatsTextFilter = (
+    With<HostPlanetStatsText>,
+    Without<LobbyErrorBannerText>,
+    Without<TextFieldValueText>,
+);
+type LobbyErrorTextFilter = (
+    With<LobbyErrorBannerText>,
+    Without<HostPlanetStatsText>,
+    Without<TextFieldValueText>,
+);
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_multiplayer_visuals(
+    mut lobby: ResMut<LobbyDraft>,
+    fields_q: Query<&TextField, Changed<TextField>>,
+    mut tab_btns: Query<(&LobbyTabButton, &mut ButtonSelected)>,
+    mut mode_btns: Query<(&HostModeButton, &mut ButtonSelected), Without<LobbyTabButton>>,
+    mut planet_btns: Query<
+        (&HostPlanetOption, &mut ButtonSelected),
+        (Without<LobbyTabButton>, Without<HostModeButton>),
+    >,
+    mut save_btns: Query<
+        (&HostSaveOption, &mut ButtonSelected),
+        (
+            Without<LobbyTabButton>,
+            Without<HostModeButton>,
+            Without<HostPlanetOption>,
+        ),
+    >,
+    mut host_sec_q: Query<&mut Node, LobbyHostSectionFilter>,
+    mut join_sec_q: Query<&mut Node, LobbyJoinSectionFilter>,
+    mut new_planet_sec_q: Query<&mut Node, HostNewPlanetSectionFilter>,
+    mut saved_slot_sec_q: Query<&mut Node, HostSavedSlotSectionFilter>,
+    mut err_banner_q: Query<(&mut Node, &mut Visibility), LobbyErrorBannerFilter>,
+    mut stats_q: Query<&mut Text, HostStatsTextFilter>,
+    mut err_text_q: Query<&mut Text, LobbyErrorTextFilter>,
+) {
+    for field in &fields_q {
+        match field.id {
+            LOBBY_NAME_FIELD_ID => lobby.player_name = field.value.clone(),
+            LOBBY_HOST_PORT_FIELD_ID => lobby.host_port = field.value.clone(),
+            LOBBY_HOST_SEED_FIELD_ID => lobby.host_seed = field.value.clone(),
+            LOBBY_JOIN_ADDR_FIELD_ID => lobby.join_addr = field.value.clone(),
+            _ => {}
+        }
+    }
+
+    if !lobby.is_changed() {
+        return;
+    }
+
+    for (tab, mut selected) in &mut tab_btns {
+        let active = tab.0 == lobby.active_tab;
+        if selected.0 != active {
+            selected.0 = active;
+        }
+    }
+    for (mode, mut selected) in &mut mode_btns {
+        let active = mode.0 == lobby.host_world_mode;
+        if selected.0 != active {
+            selected.0 = active;
+        }
+    }
+    for (opt, mut selected) in &mut planet_btns {
+        let active = opt.0 == lobby.selected_planet_idx;
+        if selected.0 != active {
+            selected.0 = active;
+        }
+    }
+    for (opt, mut selected) in &mut save_btns {
+        let active = opt.0 == lobby.selected_save_idx;
+        if selected.0 != active {
+            selected.0 = active;
+        }
+    }
+
+    for mut node in &mut host_sec_q {
+        node.display = if lobby.active_tab == LobbyTab::Host {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for mut node in &mut join_sec_q {
+        node.display = if lobby.active_tab == LobbyTab::Join {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for mut node in &mut new_planet_sec_q {
+        node.display = if lobby.host_world_mode == HostWorldMode::NewPlanet {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for mut node in &mut saved_slot_sec_q {
+        node.display = if lobby.host_world_mode == HostWorldMode::SavedSlot {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    if let Some(entry) = lobby.selected_planet()
+        && let Ok(mut text) = stats_q.single_mut()
+    {
+        **text = format_planet_stats(entry);
+    }
+
+    for (mut node, mut vis) in &mut err_banner_q {
+        match &lobby.status_error {
+            Some(_) => {
+                node.display = Display::Flex;
+                *vis = Visibility::Visible;
+            }
+            None => {
+                node.display = Display::None;
+                *vis = Visibility::Hidden;
+            }
+        }
+    }
+    for mut text in &mut err_text_q {
+        match &lobby.status_error {
+            Some(msg) => **text = format!("! {msg}"),
+            None => text.clear(),
         }
     }
 }
@@ -1225,6 +2373,377 @@ mod tests {
             .single(app.world())
             .expect("MenuToastBanner exists on Home");
         assert_eq!(*banner_vis, Visibility::Visible);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    fn build_lobby_test_app(temp_root: &Path, settings: UserSettings) -> App {
+        let saves_dir = temp_root.join("saves");
+        let config_dir = temp_root.join("config");
+        let mods_dir = temp_root.join("mods");
+        let fallback = sample_profile("mars_lobby", "Mars Lobby", 42);
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StatesPlugin, bevy::input::InputPlugin))
+            .insert_resource(AssetsRootDir(temp_root.to_path_buf()))
+            .insert_resource(SavesRootDir(saves_dir.clone()))
+            .insert_resource(UserDirs {
+                config_dir,
+                saves_dir,
+                mods_dir,
+            })
+            .insert_resource(settings)
+            .insert_resource(JsonlDesyncLogger::disabled(DesyncLogRole::Host, "test"))
+            .insert_resource(ActiveSessionConfig::solo_profile(fallback))
+            .init_resource::<HudToast>()
+            .init_resource::<crate::net::NetSessionState>()
+            .add_plugins((
+                StatePlugin {
+                    initial_state: AppState::MainMenu,
+                },
+                crate::ui::MenuUiPlugin,
+            ));
+        app.finish();
+        app.cleanup();
+        app.update();
+        app
+    }
+
+    #[test]
+    fn lobby_prefills_from_settings_and_persists_on_host_launch() {
+        let temp_root = test_temp_dir("lobby_host_prefill");
+        let planets_dir = temp_root.join("planets");
+        fs::create_dir_all(&planets_dir).expect("create planets dir");
+        fs::write(
+            planets_dir.join("mars_lobby.ron"),
+            r#"(
+                id: "mars_lobby",
+                name: "Mars Lobby",
+                seed: 12345,
+                width: 32,
+                height: 32,
+                iron_density_milli: 1000,
+                silicon_density_milli: 800,
+                solar_efficiency_milli: 900,
+                starting_credits_milli: 2000000,
+            )"#,
+        )
+        .expect("write planet");
+
+        let mut settings = UserSettings::default();
+        settings.multiplayer.player_name = "SavedLead".to_owned();
+        settings.multiplayer.default_port = 6102;
+        settings.multiplayer.last_join_addr = "10.0.0.4:6102".to_owned();
+
+        let mut app = build_lobby_test_app(&temp_root, settings);
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Multiplayer));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<MenuScreen>>().get(),
+            &MenuScreen::Multiplayer
+        );
+        {
+            let draft = app.world().resource::<LobbyDraft>();
+            assert_eq!(draft.player_name, "SavedLead");
+            assert_eq!(draft.host_port, "6102");
+            assert_eq!(draft.join_addr, "10.0.0.4:6102");
+        }
+
+        // Probe a free ephemeral port and type a new callsign + port into TextFields.
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").expect("probe available UDP port");
+        let free_port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_NAME_FIELD_ID {
+                field.value = "HostCaptain".to_owned();
+            } else if field.id == LOBBY_HOST_PORT_FIELD_ID {
+                field.value = free_port.to_string();
+            }
+        }
+        app.update();
+
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartHost));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        assert_eq!(
+            app.world().resource::<ActiveSessionConfig>().mode,
+            SessionMode::Host {
+                bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, free_port)),
+                name: "HostCaptain".to_owned(),
+            }
+        );
+
+        let user_dirs = app.world().resource::<UserDirs>().clone();
+        let reloaded = UserSettings::load_or_default(&user_dirs.settings_file());
+        assert_eq!(reloaded.multiplayer.player_name, "HostCaptain");
+        assert_eq!(reloaded.multiplayer.default_port, free_port);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn lobby_host_rejects_invalid_port_occupied_port_and_corrupt_save() {
+        let temp_root = test_temp_dir("lobby_host_errors");
+        let saves_dir = temp_root.join("saves");
+        fs::create_dir_all(&saves_dir).expect("create saves dir");
+
+        let profile = sample_profile("mars_err", "Mars Err", 7);
+        let mut world = sim_core::SimWorld::new(profile);
+        world.step();
+        let mut bytes =
+            sim_core::encode_save(&world, "Bad Payload", 1_700_000_100, &[]).expect("encode");
+        let last = bytes.last_mut().expect("non-empty");
+        *last ^= 0xFF;
+        fs::write(saves_dir.join("bad_slot.cpsave"), &bytes).expect("write corrupt save");
+
+        let mut app = build_lobby_test_app(&temp_root, UserSettings::default());
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Multiplayer));
+        app.update();
+        app.update();
+
+        // 1. Port = 0 rejected.
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_HOST_PORT_FIELD_ID {
+                field.value = "0".to_owned();
+            }
+        }
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartHost));
+        app.update();
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        assert!(
+            app.world()
+                .resource::<LobbyDraft>()
+                .status_error
+                .as_deref()
+                .is_some_and(|e| e.contains("port"))
+        );
+
+        // 2. Occupied UDP port rejected cleanly without panicking.
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind occupied socket");
+        let occupied_port = occupied.local_addr().expect("occupied addr").port();
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_HOST_PORT_FIELD_ID {
+                field.value = occupied_port.to_string();
+            }
+        }
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartHost));
+        app.update();
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        assert!(
+            app.world()
+                .resource::<LobbyDraft>()
+                .status_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unavailable"))
+        );
+        drop(occupied);
+
+        // 3. Corrupt .cpsave in SavedSlot mode rejected cleanly.
+        let free = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind free");
+        let free_port = free.local_addr().expect("free addr").port();
+        drop(free);
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_HOST_PORT_FIELD_ID {
+                field.value = free_port.to_string();
+            }
+        }
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::SelectHostWorldMode(
+                HostWorldMode::SavedSlot,
+            )));
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartHost));
+        app.update();
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        assert!(
+            app.world()
+                .resource::<LobbyDraft>()
+                .status_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Failed to load"))
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn lobby_host_launches_saved_cpsave_world_into_authoritative_server() {
+        let temp_root = test_temp_dir("lobby_host_save");
+        let saves_dir = temp_root.join("saves");
+        fs::create_dir_all(&saves_dir).expect("create saves dir");
+
+        let profile = sample_profile("mars_saved_host", "Mars Saved Host", 99);
+        let mut world = sim_core::SimWorld::new(profile);
+        for _ in 0..7 {
+            world.step();
+        }
+        let expected_hash = world.state_hash();
+        let bytes = sim_core::encode_save(&world, "Coop Base", 1_700_000_700, &[]).expect("encode");
+        fs::write(saves_dir.join("coop_base.cpsave"), bytes).expect("write save");
+
+        let mut app = build_lobby_test_app(&temp_root, UserSettings::default());
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Multiplayer));
+        app.update();
+        app.update();
+
+        let free = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind free");
+        let free_port = free.local_addr().expect("free addr").port();
+        drop(free);
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_HOST_PORT_FIELD_ID {
+                field.value = free_port.to_string();
+            }
+        }
+        app.update();
+
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::SelectHostWorldMode(
+                HostWorldMode::SavedSlot,
+            )));
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::SelectHostSave(0)));
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartHost));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::InGame
+        );
+        let cfg = app.world().resource::<ActiveSessionConfig>();
+        assert!(matches!(cfg.mode, SessionMode::Host { .. }));
+        let SessionWorldSource::PreloadedWorld(ref preloaded) = cfg.world_source else {
+            panic!("expected PreloadedWorld from SavedSlot host launch");
+        };
+        assert_eq!(preloaded.tick().0, 7);
+        assert_eq!(preloaded.state_hash(), expected_hash);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn lobby_join_validates_addr_persists_settings_and_enters_connecting() {
+        let temp_root = test_temp_dir("lobby_join_ok");
+        let mut app = build_lobby_test_app(&temp_root, UserSettings::default());
+        app.world_mut()
+            .write_message(MenuAction::OpenScreen(MenuScreen::Multiplayer));
+        app.update();
+        app.update();
+
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::SelectTab(
+                LobbyTab::Join,
+            )));
+        app.update();
+
+        // Malformed address must keep user on MenuScreen::Multiplayer with error banner.
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_JOIN_ADDR_FIELD_ID {
+                field.value = "bad_host_without_port".to_owned();
+            }
+        }
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartJoin));
+        app.update();
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::MainMenu
+        );
+        assert!(app.world().resource::<LobbyDraft>().status_error.is_some());
+
+        // Valid address persists settings and transitions to AppState::Connecting.
+        for mut field in app
+            .world_mut()
+            .query::<&mut TextField>()
+            .iter_mut(app.world_mut())
+        {
+            if field.id == LOBBY_NAME_FIELD_ID {
+                field.value = "RemoteMiner".to_owned();
+            } else if field.id == LOBBY_JOIN_ADDR_FIELD_ID {
+                field.value = "127.0.0.1:5432".to_owned();
+            }
+        }
+        app.update();
+        app.world_mut()
+            .write_message(MenuAction::Lobby(LobbyMenuAction::StartJoin));
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State<AppState>>().get(),
+            &AppState::Connecting
+        );
+        assert_eq!(
+            app.world().resource::<ActiveSessionConfig>().mode,
+            SessionMode::Join {
+                server_addr: "127.0.0.1:5432".parse().expect("valid addr"),
+                name: "RemoteMiner".to_owned(),
+                client_id: match app.world().resource::<ActiveSessionConfig>().mode {
+                    SessionMode::Join { client_id, .. } => client_id,
+                    _ => 0,
+                },
+            }
+        );
+
+        let user_dirs = app.world().resource::<UserDirs>().clone();
+        let reloaded = UserSettings::load_or_default(&user_dirs.settings_file());
+        assert_eq!(reloaded.multiplayer.player_name, "RemoteMiner");
+        assert_eq!(reloaded.multiplayer.last_join_addr, "127.0.0.1:5432");
 
         let _ = fs::remove_dir_all(&temp_root);
     }

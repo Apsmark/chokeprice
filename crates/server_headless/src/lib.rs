@@ -5,8 +5,11 @@
 //! `client_bevy --host` (host-client co-op session) so command validation,
 //! deterministic ordering, snapshots, checksums, and cursor routing never diverge.
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::fs;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use lightyear::connection::client::Disconnecting;
@@ -20,7 +23,10 @@ use net_protocol::{
     PROTOCOL_ID, PeerCursor, PeerCursorBatch, PeerDescriptor, PeerRoster, ReliableOrderedChannel,
     WorldSnapshot, blake3_hex, command_batch_hash, peer_color_for_id, sanitize_peer_name,
 };
-use sim_core::{PlayerCommand, PlayerId, SimWorld, TilePos, vanilla_mod_set_hash};
+use sim_core::{
+    ModStamp, PlayerCommand, PlayerId, SaveError, SaveHeader, SimWorld, TilePos,
+    compute_mod_set_hash, decode_save, vanilla_mod_set_hash,
+};
 
 /// Authoritative server `SimWorld` wrapper.
 ///
@@ -171,6 +177,87 @@ impl Default for CursorBroadcastTimer {
     }
 }
 
+/// Errors produced when loading a `.cpsave` file for authoritative server hosting.
+#[derive(Debug)]
+pub enum ServerSaveLoadError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Decode(SaveError),
+    ModMismatch {
+        expected_hash: [u8; 32],
+        found_hash: [u8; 32],
+    },
+}
+
+impl fmt::Display for ServerSaveLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to read save file {}: {source}", path.display())
+            }
+            Self::Decode(err) => write!(f, "corrupt or incompatible save: {err}"),
+            Self::ModMismatch {
+                expected_hash,
+                found_hash,
+            } => write!(
+                f,
+                "save active mod set ({}) does not match server enabled mods ({})",
+                &blake3_hex(found_hash)[..12],
+                &blake3_hex(expected_hash)[..12]
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ServerSaveLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Decode(err) => Some(err),
+            Self::ModMismatch { .. } => None,
+        }
+    }
+}
+
+/// Probe whether `bind_addr` can be bound as a UDP socket before spawning `NetcodeServer`.
+///
+/// Lightyear's `UdpEndpointPlugin` handles `LinkStart` bind errors via Bevy's fallible observer
+/// handler (which panics by default on `AddrInUse` or `PermissionDenied`). Probing beforehand lets
+/// both CLI and UI callers surface bind errors gracefully.
+pub fn check_udp_port_bindable(bind_addr: SocketAddr) -> Result<(), std::io::Error> {
+    UdpSocket::bind(bind_addr).map(drop)
+}
+
+/// Decode, `blake3`-verify, and mod-check a `.cpsave` file into [`AuthoritativeSimWorld`] and [`ServerModPolicy`].
+///
+/// # Errors
+///
+/// Returns [`ServerSaveLoadError`] if reading, decoding, checksum verification, or mod-set parity fails.
+pub fn load_authoritative_save_from_path(
+    path: &Path,
+    local_mods: &[ModStamp],
+) -> Result<(SaveHeader, AuthoritativeSimWorld, ServerModPolicy), ServerSaveLoadError> {
+    let bytes = fs::read(path).map_err(|source| ServerSaveLoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let (header, world) = decode_save(&bytes).map_err(ServerSaveLoadError::Decode)?;
+    let expected_hash = compute_mod_set_hash(local_mods);
+    let found_hash = compute_mod_set_hash(&header.active_mods);
+    if expected_hash != found_hash {
+        return Err(ServerSaveLoadError::ModMismatch {
+            expected_hash,
+            found_hash,
+        });
+    }
+    let policy = ServerModPolicy {
+        required_mod_set_hash: found_hash,
+    };
+    Ok((header, AuthoritativeSimWorld::new(world), policy))
+}
+
 /// Spawn a Netcode UDP server entity listening on `bind_addr` and trigger `Start`.
 pub fn spawn_netcode_udp_server(commands: &mut Commands, bind_addr: SocketAddr) -> Entity {
     let mut netcode_config = lightyear::prelude::server::NetcodeConfig::default()
@@ -203,6 +290,7 @@ pub fn reset_authoritative_server_resources(commands: &mut Commands) {
 /// and reset all server session resources cleanly.
 pub fn teardown_authoritative_server(commands: &mut Commands) {
     commands.remove_resource::<AuthoritativeSimWorld>();
+    commands.insert_resource(ServerModPolicy::default());
     reset_authoritative_server_resources(commands);
 }
 

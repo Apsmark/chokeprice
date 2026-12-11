@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use lightyear::prelude::client::*;
-use lightyear::prelude::server::{ClientOf, Stop};
+use lightyear::prelude::server::Stop;
 use lightyear::prelude::*;
 use net_protocol::{
     AcceptedCommand, AcceptedCommandBatch, CURSOR_SEND_INTERVAL, ChecksumReport,
@@ -17,8 +17,8 @@ use net_protocol::{
     WorldSnapshot, command_batch_hash,
 };
 use server_headless::{
-    AuthoritativeSimWorld, reset_authoritative_server_resources, spawn_netcode_udp_server,
-    teardown_authoritative_server,
+    AuthoritativeSimWorld, ServerModPolicy, check_udp_port_bindable,
+    reset_authoritative_server_resources, spawn_netcode_udp_server, teardown_authoritative_server,
 };
 use sim_core::{CommandError, PlayerId, Tick, TilePos, vanilla_mod_set_hash};
 
@@ -26,7 +26,7 @@ use crate::cli::LaunchMode;
 use crate::input::InputSystems;
 use crate::map::{HoveredTile, update_hovered_tile};
 use crate::sim::{HudToast, LocalSimWorld, PendingCommands};
-use crate::state::{ActiveSessionConfig, AppState, InGameEnterSet};
+use crate::state::{ActiveSessionConfig, AppState, InGameEnterSet, MenuScreen};
 
 /// Active networking session topology for `client_bevy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,10 +140,69 @@ impl NetSessionState {
         !matches!(self.mode, SessionMode::Solo)
     }
 
+    pub const fn hello_sent_flag(&self) -> bool {
+        self.hello_sent
+    }
+
     fn allocate_seq(&mut self) -> u32 {
         let seq = self.next_client_seq;
         self.next_client_seq = self.next_client_seq.saturating_add(1);
         seq
+    }
+}
+
+/// Maximum time in seconds allowed for the `AppState::Connecting` handshake before aborting.
+pub const CONNECTING_TIMEOUT_SECS: f32 = 5.0;
+
+/// Watchdog timer guarding [`AppState::Connecting`] against hung or unreachable hosts.
+#[derive(Resource, Debug, Clone)]
+pub struct ConnectingWatchdog {
+    pub timer: Timer,
+}
+
+impl Default for ConnectingWatchdog {
+    fn default() -> Self {
+        let mut timer = Timer::from_seconds(CONNECTING_TIMEOUT_SECS, TimerMode::Once);
+        timer.pause();
+        Self { timer }
+    }
+}
+
+impl ConnectingWatchdog {
+    /// Reset and arm the 5-second handshake timeout.
+    pub fn restart(&mut self) {
+        self.timer = Timer::from_seconds(CONNECTING_TIMEOUT_SECS, TimerMode::Once);
+    }
+
+    #[must_use]
+    pub fn elapsed_secs(&self) -> f32 {
+        self.timer.elapsed_secs()
+    }
+
+    #[must_use]
+    pub fn duration_secs(&self) -> f32 {
+        self.timer.duration().as_secs_f32()
+    }
+}
+
+/// Persistent error banner reason carried back to [`MenuScreen::Multiplayer`] on abort/failure.
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionFailureNotice(pub Option<String>);
+
+/// Route a failed, rejected, timed-out, or canceled connection back to `MenuScreen::Multiplayer`.
+pub(crate) fn abort_connecting_to_multiplayer(
+    reason: impl Into<String>,
+    notice: &mut ConnectionFailureNotice,
+    toast: &mut HudToast,
+    next_app_state: &mut NextState<AppState>,
+    next_menu_screen: Option<&mut NextState<MenuScreen>>,
+) {
+    let msg = reason.into();
+    notice.0 = Some(msg.clone());
+    toast.error(msg);
+    next_app_state.set_if_different(AppState::MainMenu);
+    if let Some(next_menu) = next_menu_screen {
+        next_menu.set_if_different(MenuScreen::Multiplayer);
     }
 }
 
@@ -153,6 +212,8 @@ pub struct ClientNetPlugin;
 impl Plugin for ClientNetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NetSessionState>()
+            .init_resource::<ConnectingWatchdog>()
+            .init_resource::<ConnectionFailureNotice>()
             .add_systems(OnEnter(AppState::Connecting), start_joining_session)
             .add_systems(
                 OnEnter(AppState::InGame),
@@ -188,6 +249,7 @@ impl Plugin for ClientNetPlugin {
             .add_systems(
                 Update,
                 (
+                    tick_connecting_watchdog.run_if(in_state(AppState::Connecting)),
                     send_client_hello.run_if(
                         (in_state(AppState::Connecting).or_else(in_state(AppState::InGame)))
                             .and_then(is_networked_session),
@@ -207,13 +269,17 @@ fn is_networked_session(session: Res<NetSessionState>) -> bool {
     session.is_networked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_joining_session(
     mut commands: Commands,
     config: Res<ActiveSessionConfig>,
     mut session: ResMut<NetSessionState>,
+    mut watchdog: ResMut<ConnectingWatchdog>,
+    mut notice: ResMut<ConnectionFailureNotice>,
     mut logger: ResMut<JsonlDesyncLogger>,
     mut toast: ResMut<HudToast>,
     mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
 ) {
     let SessionMode::Join {
         server_addr,
@@ -226,6 +292,8 @@ fn start_joining_session(
         return;
     };
 
+    watchdog.restart();
+    notice.0 = None;
     *session = NetSessionState::from_mode(config.mode.clone());
     logger.set_role(DesyncLogRole::Client);
     logger.set_peer_id(name.clone());
@@ -244,13 +312,30 @@ fn start_joining_session(
         Ok(client) => client,
         Err(err) => {
             error!("Failed to initialize NetcodeClient: {err}");
-            toast.show(format!("Failed to initialize client: {err}"));
-            next_app_state.set_if_different(AppState::MainMenu);
+            abort_connecting_to_multiplayer(
+                format!("Failed to initialize client for {server_addr}: {err}"),
+                &mut notice,
+                &mut toast,
+                &mut next_app_state,
+                next_menu_screen.as_deref_mut(),
+            );
             return;
         }
     };
 
     let local_bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    if let Err(err) = check_udp_port_bindable(local_bind) {
+        error!("Failed to bind local UDP socket for join: {err}");
+        abort_connecting_to_multiplayer(
+            format!("Failed to open local UDP socket: {err}"),
+            &mut notice,
+            &mut toast,
+            &mut next_app_state,
+            next_menu_screen.as_deref_mut(),
+        );
+        return;
+    }
+
     let client_entity = commands
         .spawn((
             Name::new("RemoteUdpClient"),
@@ -271,12 +356,17 @@ fn start_joining_session(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_ingame_session(
     mut commands: Commands,
     config: Res<ActiveSessionConfig>,
     mut sim: ResMut<LocalSimWorld>,
     mut session: ResMut<NetSessionState>,
+    mut notice: ResMut<ConnectionFailureNotice>,
     mut logger: ResMut<JsonlDesyncLogger>,
+    mut toast: ResMut<HudToast>,
+    mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
 ) {
     match &config.mode {
         SessionMode::Solo => {
@@ -287,6 +377,18 @@ fn prepare_ingame_session(
             logger.set_peer_id("solo");
         }
         SessionMode::Host { bind_addr, name } => {
+            if let Err(err) = check_udp_port_bindable(*bind_addr) {
+                error!("Failed to bind UDP host socket at {bind_addr}: {err}");
+                abort_connecting_to_multiplayer(
+                    format!("Unable to bind UDP port {}: {err}", bind_addr.port()),
+                    &mut notice,
+                    &mut toast,
+                    &mut next_app_state,
+                    next_menu_screen.as_deref_mut(),
+                );
+                return;
+            }
+
             let world = config.world_source.build_world();
             sim.replace_world(world.clone());
             *session = NetSessionState::from_mode(config.mode.clone());
@@ -294,6 +396,9 @@ fn prepare_ingame_session(
             logger.set_peer_id(name.clone());
 
             reset_authoritative_server_resources(&mut commands);
+            commands.insert_resource(ServerModPolicy {
+                required_mod_set_hash: config.required_mod_set_hash,
+            });
             commands.insert_resource(AuthoritativeSimWorld::new(world));
 
             let server_entity = spawn_netcode_udp_server(&mut commands, *bind_addr);
@@ -321,7 +426,7 @@ fn prepare_ingame_session(
     }
 }
 
-pub(crate) type NonClientPeerFilter = (With<ClientOf>, Without<Client>);
+pub(crate) type NonClientPeerFilter = (With<lightyear::prelude::server::LinkOf>, Without<Client>);
 
 #[derive(SystemParam)]
 pub(crate) struct NetShutdownQueries<'w, 's> {
@@ -337,6 +442,10 @@ pub(crate) fn shutdown_active_network_session(
 ) {
     for entity in &net.clients_q {
         commands.trigger(Disconnect { entity });
+        commands.trigger(Unlink {
+            entity,
+            reason: UnlinkReason::UserRequested(None),
+        });
         commands.entity(entity).try_despawn();
     }
 
@@ -364,8 +473,47 @@ pub(crate) fn shutdown_active_network_session(
     net.session.last_join_rejection = preserved_rejection;
 }
 
-fn teardown_network_session(mut commands: Commands, mut net: NetShutdownQueries<'_, '_>) {
+fn teardown_network_session(
+    mut commands: Commands,
+    mut net: NetShutdownQueries<'_, '_>,
+    mut watchdog: ResMut<ConnectingWatchdog>,
+) {
+    watchdog.timer.pause();
     shutdown_active_network_session(&mut commands, &mut net);
+}
+
+fn tick_connecting_watchdog(
+    time: Res<Time>,
+    session: Res<NetSessionState>,
+    mut watchdog: ResMut<ConnectingWatchdog>,
+    mut notice: ResMut<ConnectionFailureNotice>,
+    mut toast: ResMut<HudToast>,
+    mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
+) {
+    if session.has_snapshot || watchdog.timer.is_paused() {
+        return;
+    }
+
+    watchdog.timer.tick(time.delta());
+    if watchdog.timer.just_finished() {
+        let target = match &session.mode {
+            SessionMode::Join { server_addr, .. } => server_addr.to_string(),
+            _ => "server".to_owned(),
+        };
+        let reason = format!(
+            "Connection to {target} timed out after {:.0}s",
+            CONNECTING_TIMEOUT_SECS
+        );
+        warn!("{reason}");
+        abort_connecting_to_multiplayer(
+            reason,
+            &mut notice,
+            &mut toast,
+            &mut next_app_state,
+            next_menu_screen.as_deref_mut(),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,7 +523,9 @@ fn handle_connection_state(
     connected_q: Query<(), (With<Client>, With<Connected>)>,
     app_state: Res<State<AppState>>,
     mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
     mut session: ResMut<NetSessionState>,
+    mut notice: ResMut<ConnectionFailureNotice>,
     mut toast: ResMut<HudToast>,
 ) {
     if !connecting_q.is_empty() || !connected_q.is_empty() {
@@ -397,13 +547,23 @@ fn handle_connection_state(
         session.pending_checksums.clear();
         session.last_sent_cursor = None;
         session.sync_status = SyncStatus::Connecting;
-        if let Some(reason) = &session.last_join_rejection {
-            toast.show(format!("Join rejected: {reason}"));
+        let reason = if let Some(rejection) = &session.last_join_rejection {
+            format!("Join rejected: {rejection}")
         } else if let Some(disc) = disconnected_q.iter().next() {
-            toast.show(format!("Disconnected: {}", disc.reason));
-        }
+            format!("Disconnected: {}", disc.reason)
+        } else {
+            "Disconnected from server".to_owned()
+        };
         if *app_state.get() == AppState::Connecting {
-            next_app_state.set_if_different(AppState::MainMenu);
+            abort_connecting_to_multiplayer(
+                reason,
+                &mut notice,
+                &mut toast,
+                &mut next_app_state,
+                next_menu_screen.as_deref_mut(),
+            );
+        } else {
+            toast.show(reason);
         }
     }
 }
@@ -411,22 +571,33 @@ fn handle_connection_state(
 type ConnectedClientFilter = (With<Client>, With<Connected>);
 type JoinRejectedReceiverItem<'w> = (Entity, &'w mut MessageReceiver<JoinRejected>);
 
+#[allow(clippy::too_many_arguments)]
 fn recv_join_rejected(
     mut commands: Commands,
     mut receivers_q: Query<JoinRejectedReceiverItem<'_>, ConnectedClientFilter>,
     app_state: Res<State<AppState>>,
     mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
     mut session: ResMut<NetSessionState>,
+    mut notice: ResMut<ConnectionFailureNotice>,
     mut toast: ResMut<HudToast>,
 ) {
     for (entity, mut receiver) in &mut receivers_q {
         for rejected in receiver.receive() {
             error!("Server rejected join: {}", rejected.reason);
+            let msg = format!("Join rejected: {}", rejected.reason);
             session.last_join_rejection = Some(rejected.reason.clone());
-            toast.show(format!("Join rejected: {}", rejected.reason));
             commands.trigger(Disconnect { entity });
             if *app_state.get() == AppState::Connecting {
-                next_app_state.set_if_different(AppState::MainMenu);
+                abort_connecting_to_multiplayer(
+                    msg,
+                    &mut notice,
+                    &mut toast,
+                    &mut next_app_state,
+                    next_menu_screen.as_deref_mut(),
+                );
+            } else {
+                toast.show(msg);
             }
         }
     }
@@ -487,10 +658,13 @@ fn flush_outbound_commands(
 
 fn send_local_cursor_throttled(
     time: Res<Time>,
-    hovered: Res<HoveredTile>,
+    hovered: Option<Res<HoveredTile>>,
     mut senders_q: Query<&mut MessageSender<ClientCursorUpdate>, (With<Client>, With<Connected>)>,
     mut session: ResMut<NetSessionState>,
 ) {
+    let Some(hovered) = hovered else {
+        return;
+    };
     session.cursor_send_timer.tick(time.delta());
     if !session.cursor_send_timer.just_finished() || !session.has_snapshot {
         return;
@@ -509,13 +683,18 @@ fn send_local_cursor_throttled(
     session.last_sent_cursor = Some(current);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recv_world_snapshots(
     mut receivers_q: Query<&mut MessageReceiver<WorldSnapshot>, (With<Client>, With<Connected>)>,
     mut sim: ResMut<LocalSimWorld>,
     mut session: ResMut<NetSessionState>,
+    mut watchdog: ResMut<ConnectingWatchdog>,
+    mut notice: ResMut<ConnectionFailureNotice>,
     mut logger: ResMut<JsonlDesyncLogger>,
     mut toast: ResMut<HudToast>,
+    app_state: Res<State<AppState>>,
     mut next_app_state: ResMut<NextState<AppState>>,
+    mut next_menu_screen: Option<ResMut<NextState<MenuScreen>>>,
 ) {
     for mut receiver in &mut receivers_q {
         for snapshot in receiver.receive() {
@@ -526,6 +705,8 @@ fn recv_world_snapshots(
                     session.local_player_id = Some(snapshot.assigned_player_id);
                     session.has_snapshot = true;
                     session.last_join_rejection = None;
+                    notice.0 = None;
+                    watchdog.timer.pause();
                     session.sync_status = SyncStatus::SyncOk {
                         last_verified_tick: snap_tick,
                     };
@@ -547,7 +728,18 @@ fn recv_world_snapshots(
                         expected_hash: snapshot.state_hash,
                         actual_hash,
                     };
-                    toast.show(format!("Snapshot error: {err}"));
+                    let msg = format!("Snapshot error: {err}");
+                    if *app_state.get() == AppState::Connecting {
+                        abort_connecting_to_multiplayer(
+                            msg,
+                            &mut notice,
+                            &mut toast,
+                            &mut next_app_state,
+                            next_menu_screen.as_deref_mut(),
+                        );
+                    } else {
+                        toast.show(msg);
+                    }
                 }
             }
         }

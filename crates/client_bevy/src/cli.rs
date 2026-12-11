@@ -29,6 +29,7 @@ pub enum LaunchMode {
 pub struct ClientCli {
     pub mode: LaunchMode,
     pub planet_path: Option<PathBuf>,
+    pub load_path: Option<PathBuf>,
     pub debug_jsonl: Option<PathBuf>,
 }
 
@@ -43,12 +44,22 @@ impl ClientCli {
     }
 
     pub fn window_title(&self) -> String {
+        let save_suffix = self
+            .load_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|stem| format!(" ({stem})"))
+            .unwrap_or_default();
         match &self.mode {
             LaunchMode::MainMenu => "Chokeprice".to_owned(),
-            LaunchMode::Solo => "Chokeprice — Mars Prototype [SOLO]".to_owned(),
-            LaunchMode::Host { bind_addr, name } => {
-                format!("Chokeprice — {name} [HOST :{}]", bind_addr.port())
-            }
+            LaunchMode::Solo => format!("Chokeprice — Mars Prototype [SOLO{save_suffix}]"),
+            LaunchMode::Host { bind_addr, name } => format!(
+                "Chokeprice — {name} [HOST :{}{} ]",
+                bind_addr.port(),
+                save_suffix
+            )
+            .replace(" ]", "]"),
             LaunchMode::Join {
                 server_addr, name, ..
             } => format!("Chokeprice — {name} [JOIN {server_addr}]"),
@@ -87,6 +98,7 @@ where
     let mut name: Option<String> = None;
     let mut client_id: Option<u64> = None;
     let mut planet_path: Option<PathBuf> = None;
+    let mut load_path: Option<PathBuf> = None;
     let mut debug_jsonl: Option<PathBuf> = None;
 
     let mut args = iter.into_iter().map(Into::into);
@@ -152,6 +164,12 @@ where
                     .ok_or_else(|| "--planet requires a path to a .ron profile".to_owned())?;
                 planet_path = Some(PathBuf::from(raw));
             }
+            "--load" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--load requires a path to a .cpsave file".to_owned())?;
+                load_path = Some(PathBuf::from(raw));
+            }
             "--debug-jsonl" => {
                 let raw = args
                     .next()
@@ -164,7 +182,15 @@ where
         }
     }
 
+    if load_path.is_some() && planet_path.is_some() {
+        return Err("cannot combine --load with --planet".to_owned());
+    }
+    if load_path.is_some() && raw_mode == RawMode::Join {
+        return Err("cannot combine --load with --join".to_owned());
+    }
+
     let mode = match raw_mode {
+        RawMode::Unset if load_path.is_some() => LaunchMode::Solo,
         RawMode::Unset => LaunchMode::MainMenu,
         RawMode::Solo => LaunchMode::Solo,
         RawMode::Host => LaunchMode::Host {
@@ -173,11 +199,11 @@ where
         },
         RawMode::Join => {
             let raw_addr = join_addr_raw.ok_or_else(|| "--join requires <ip:port>".to_owned())?;
-            let server_addr = resolve_server_addr(&raw_addr)?;
+            let server_addr = resolve_join_server_addr(&raw_addr)?;
             LaunchMode::Join {
                 server_addr,
                 name: name.unwrap_or_else(|| "Peer".to_owned()),
-                client_id: client_id.unwrap_or_else(default_client_id),
+                client_id: client_id.unwrap_or_else(generate_client_id),
             }
         }
     };
@@ -185,23 +211,39 @@ where
     Ok(ParseCliOutcome::Run(ClientCli {
         mode,
         planet_path,
+        load_path,
         debug_jsonl,
     }))
 }
 
-fn resolve_server_addr(raw: &str) -> Result<SocketAddr, String> {
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Ok(addr);
+/// Parse and resolve a `<ip:port>` or `<host:port>` remote server address for Join mode.
+///
+/// # Errors
+///
+/// Returns an error string if the input is empty, unresolvable, or specifies port `0`.
+pub fn resolve_join_server_addr(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("server address must not be empty (e.g. 127.0.0.1:5000)".to_owned());
     }
-    let mut resolved = raw
-        .to_socket_addrs()
-        .map_err(|err| format!("failed to resolve --join '{raw}': {err}"))?;
-    resolved
-        .next()
-        .ok_or_else(|| format!("--join '{raw}' resolved to zero socket addresses"))
+    let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        addr
+    } else {
+        let mut resolved = trimmed
+            .to_socket_addrs()
+            .map_err(|err| format!("failed to resolve '{trimmed}': {err}"))?;
+        resolved
+            .next()
+            .ok_or_else(|| format!("'{trimmed}' resolved to zero socket addresses"))?
+    };
+    if addr.port() == 0 {
+        return Err("server port must be between 1 and 65535".to_owned());
+    }
+    Ok(addr)
 }
 
-fn default_client_id() -> u64 {
+/// Generate a non-zero Netcode client ID from process ID and monotonic timestamp entropy.
+pub fn generate_client_id() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -212,7 +254,7 @@ fn default_client_id() -> u64 {
 }
 
 pub fn usage_string() -> &'static str {
-    "Usage: client_bevy [--solo | --host [--port 5000] [--bind 0.0.0.0] [--name P1] | --join 127.0.0.1:5000 [--name P2]] [--planet <path>] [--debug-jsonl <path>]"
+    "Usage: client_bevy [--solo | --host [--port 5000] [--bind 0.0.0.0] [--name P1] | --join 127.0.0.1:5000 [--name P2]] [--planet <path> | --load <save.cpsave>] [--debug-jsonl <path>]"
 }
 
 #[cfg(test)]
@@ -274,5 +316,57 @@ mod tests {
     fn rejects_conflicting_mode_flags() {
         assert!(parse_args_from(["--host", "--join", "127.0.0.1:5000"]).is_err());
         assert!(parse_args_from(["--solo", "--host"]).is_err());
+    }
+
+    #[test]
+    fn parses_load_with_solo_and_host_and_rejects_conflicts() {
+        let solo_load = match parse_args_from(["--solo", "--load", "saves/colony.cpsave"])
+            .expect("--solo --load parses")
+        {
+            ParseCliOutcome::Run(cli) => cli,
+            ParseCliOutcome::Help => panic!("unexpected help"),
+        };
+        assert_eq!(solo_load.mode, LaunchMode::Solo);
+        assert_eq!(
+            solo_load.load_path,
+            Some(PathBuf::from("saves/colony.cpsave"))
+        );
+
+        let bare_load =
+            match parse_args_from(["--load", "saves/colony.cpsave"]).expect("bare --load parses") {
+                ParseCliOutcome::Run(cli) => cli,
+                ParseCliOutcome::Help => panic!("unexpected help"),
+            };
+        assert_eq!(bare_load.mode, LaunchMode::Solo);
+        assert_eq!(
+            bare_load.load_path,
+            Some(PathBuf::from("saves/colony.cpsave"))
+        );
+
+        let host_load = match parse_args_from([
+            "--host",
+            "--port",
+            "5200",
+            "--name",
+            "Host",
+            "--load",
+            "saves/colony.cpsave",
+        ])
+        .expect("--host --load parses")
+        {
+            ParseCliOutcome::Run(cli) => cli,
+            ParseCliOutcome::Help => panic!("unexpected help"),
+        };
+        assert!(matches!(host_load.mode, LaunchMode::Host { .. }));
+        assert_eq!(
+            host_load.load_path,
+            Some(PathBuf::from("saves/colony.cpsave"))
+        );
+
+        assert!(parse_args_from(["--join", "127.0.0.1:5000", "--load", "a.cpsave"]).is_err());
+        assert!(parse_args_from(["--load", "a.cpsave", "--planet", "mars.ron"]).is_err());
+        assert!(parse_args_from(["--load"]).is_err());
+        assert!(resolve_join_server_addr("127.0.0.1:0").is_err());
+        assert!(resolve_join_server_addr("not_an_addr").is_err());
     }
 }

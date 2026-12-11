@@ -26,8 +26,6 @@
             id: "multiplayer",
             label: "Multiplayer",
             action: OpenScreen(Multiplayer),
-            enabled: false,
-            badge: Some("PHASE 5"),
         ),
         (
             id: "mods",
